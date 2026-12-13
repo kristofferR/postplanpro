@@ -1,0 +1,107 @@
+import { parse } from "parse5";
+import { pool, withTransaction } from "./db.js";
+import { getHtmlObject } from "./storage.js";
+
+// Index static text only. Never evaluate a draft or load its images and scripts.
+// Chunk long sections to keep each PostgreSQL tsvector well below its size limit.
+export function searchSections(pages) {
+  const sections = [];
+  for (const { path, html } of pages) {
+    let heading = "";
+    let anchor = "";
+    let words = [];
+    function flush() {
+      const body = words.join(" ").replace(/\s+/g, " ").trim();
+      if (!body && !heading) return;
+      for (let i = 0; i < Math.max(body.length, 1); i += 16000) {
+        sections.push({ path, heading, anchor, body: body.slice(i, i + 16000).toWellFormed() });
+      }
+      words = [];
+    }
+    const stack = [parse(html)];
+    while (stack.length) {
+      const node = stack.pop();
+      if (node.nodeName === "#text") {
+        words.push(node.value);
+        continue;
+      }
+      if (["script", "style", "head", "template", "svg", "noscript"].includes(node.tagName) ||
+          node.attrs?.some(a => a.name === "hidden" || (a.name === "aria-hidden" && a.value === "true"))) continue;
+      if (/^h[1-6]$/.test(node.tagName)) {
+        flush();
+        const id = node.attrs.find(a => a.name === "id")?.value;
+        anchor = id && id.length <= 512 ? id.toWellFormed() : "";
+        const inline = [...node.childNodes].reverse();
+        while (inline.length) {
+          const child = inline.pop();
+          if (child.nodeName === "#text") words.push(child.value);
+          if (!["script", "style", "svg"].includes(child.tagName) && child.childNodes) {
+            for (let i = child.childNodes.length - 1; i >= 0; i--) inline.push(child.childNodes[i]);
+          }
+        }
+        heading = words.join("").trim().slice(0, 300).toWellFormed();
+        words = [];
+        continue;
+      }
+      if (node.childNodes) {
+        for (let i = node.childNodes.length - 1; i >= 0; i--) stack.push(node.childNodes[i]);
+      }
+    }
+    flush();
+  }
+  return sections.length ? sections : [{ path: "index.html", body: "" }];
+}
+
+export async function indexDraft(client, draftId, versionId, sections) {
+  await client.query("DELETE FROM draft_search WHERE draft_id = $1", [draftId]);
+  await client.query(
+    `INSERT INTO draft_search (draft_id, version_id, path, section_number, anchor, heading, body)
+     SELECT $1, $2, path, row_number() OVER (), anchor, heading, body
+     FROM jsonb_to_recordset($3::jsonb) AS section(path text, anchor text, heading text, body text)`,
+    [draftId, versionId, JSON.stringify(sections)]
+  );
+}
+
+// Older drafts live in object storage. Read one at a time after startup, then
+// recheck under the upload lock so a slow fetch cannot replace a newer index.
+export async function backfillSearch() {
+  const lock = await pool.connect();
+  try {
+    const { rows } = await lock.query("SELECT pg_try_advisory_lock(719854, 1) AS acquired");
+    if (rows[0].acquired) await indexMissingDrafts();
+  } finally {
+    // Closing this dedicated connection releases the session lock on errors too.
+    lock.release(true);
+  }
+}
+
+async function indexMissingDrafts() {
+  let cursor = "";
+  while (true) {
+    const { rows } = await pool.query(
+      `SELECT d.id, v.id AS version_id, v.object_key FROM drafts d
+       JOIN draft_versions v ON v.id = d.current_version_id
+       WHERE d.id > $1 AND d.deleted_at IS NULL AND NOT d.access_disabled AND (d.disabled_at IS NULL OR d.is_private)
+         AND NOT EXISTS (SELECT 1 FROM draft_search s WHERE s.draft_id = d.id AND s.version_id = v.id)
+       ORDER BY d.id LIMIT 25`, [cursor]
+    );
+    if (!rows.length) return;
+    for (const row of rows) {
+      cursor = row.id;
+      try {
+        const extra = await pool.query("SELECT path, object_key FROM draft_pages WHERE draft_version_id = $1", [row.version_id]);
+        const sections = [];
+        for (const p of [{ path: "index.html", object_key: row.object_key }, ...extra.rows]) {
+          const html = await getHtmlObject(p.object_key);
+          for (const section of searchSections([{ path: p.path, html }])) sections.push(section);
+        }
+        await withTransaction(async client => {
+          const current = await client.query("SELECT id FROM drafts WHERE id = $1 AND current_version_id = $2 AND deleted_at IS NULL AND NOT access_disabled FOR UPDATE", [row.id, row.version_id]);
+          if (current.rowCount) await indexDraft(client, row.id, row.version_id, sections);
+        });
+      } catch (error) {
+        console.warn("Could not index draft", row.id, error.name);
+      }
+    }
+  }
+}

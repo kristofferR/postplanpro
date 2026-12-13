@@ -370,7 +370,7 @@ export function validateUpload(pages, { maxBytes = Infinity, maxPages = Infinity
   if (totalBytes > maxBytes) {
     issues.push(
       uploadIssue("too-large", sizeMessage(totalBytes, maxBytes), {
-        fix: "Ask for the large-uploads flag, or split the report into linked pages. Do not drop requested content."
+        fix: "Ask for the large-uploads flag or split the report into separate linked uploads. All pages in one upload share the limit."
       })
     );
   }

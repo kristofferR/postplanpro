@@ -1,6 +1,6 @@
 const buckets = new Map();
 
-export function createRateLimiter({ windowMs, max, keyPrefix, key }) {
+export function createRateLimiter({ windowMs, max, keyPrefix, key, onLimit }) {
   return function rateLimiter(req, res, next) {
     const now = Date.now();
     const identity = key ? key(req) : req.auth?.id || req.ip || "anonymous";
@@ -15,7 +15,9 @@ export function createRateLimiter({ windowMs, max, keyPrefix, key }) {
     current.count += 1;
     if (current.count > max) {
       res.setHeader("Retry-After", String(Math.ceil((current.resetAt - now) / 1000)));
-      return res.status(429).json({ ok: false, error: "Upload rate limit exceeded." });
+      res.status(429);
+      if (onLimit) return onLimit(req, res);
+      return res.json({ ok: false, error: "Upload rate limit exceeded." });
     }
 
     next();

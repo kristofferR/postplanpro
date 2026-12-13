@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { Command } from "commander";
+import { Command, CommanderError } from "commander";
 import { formatBytes, formatIssue, validateUpload } from "../src/html-policy.js";
+import { validRepo } from "../src/repo.js";
 
 // Single source of truth for the version: package.json. CI bumps it on every
 // merge to main, so a hardcoded copy here would immediately drift.
@@ -23,7 +24,10 @@ class CliError extends Error {}
 // Postplan could not be reached at all: DNS, TLS, timeouts, refused sockets.
 class NetworkError extends CliError {}
 
-const program = new Command();
+// Commander copies exit and output settings when it creates each subcommand.
+const jsonOutput = process.argv.includes("--json");
+const program = new Command().exitOverride().enablePositionalOptions();
+if (jsonOutput) program.configureOutput({ writeErr() {} });
 
 program
   .name("postplan")
@@ -103,6 +107,15 @@ program
   .option("--slug <name>", "Publish at a custom URL (<name>.postplan.dev); the same slug always updates the same draft. With --draft, renames that draft")
   .option("--draft <draft-id>", "Update a specific draft")
   .option("--new", "Always create a new draft")
+  .option("--private", "Create or update an owner-only draft")
+  .option("--public", "Require a public draft")
+  .option("--if-version <number>", "Only update the version you reviewed")
+  .option("--project <name>", "Set a project label independent of the Git repository")
+  .option("--repo <owner/name>", "Set the GitHub repository instead of detecting it from Git")
+  .option("--harness <name>", "Harness that made this version (owner only)")
+  .option("--model <name>", "Model that made this version (owner only)")
+  .option("--thread <url>", "Link the originating T3 thread for the owner")
+  .option("--operation-id <id>", "Reuse this unique ID when retrying from another machine")
   .option("--description <text>", "Set a short description for the draft")
   .option("--json", "Print the publication receipt as JSON")
   .option("--api-url <url>", "Override the default Postplan API base URL")
@@ -115,32 +128,66 @@ program
     }
     const { apiUrl, apiKey } = readAuth(options.apiUrl);
     const source = readUploadSource(target);
-    // A slug names the draft by itself, so the saved mapping for this path is
-    // only used without one. `--draft <id> --slug <name>` renames a draft.
-    const mappedDraftId =
-      options.new || options.draft || options.slug !== undefined
-        ? null
-        : findDraftMapping(apiUrl, source.resolved)?.draftId || null;
+    if (options.private && options.public) throw new CliError("Choose either --private or --public.");
+    const mapping = findDraftMapping(apiUrl, source.resolved);
+    const mappedDraftId = options.new || options.draft || options.slug !== undefined ? null : mapping?.draftId || null;
     const draftId = options.draft || mappedDraftId;
-
+    if (options.operationId && !options.new && !options.draft && !options.slug) {
+      throw new CliError("With --operation-id, specify --new, --draft, or --slug so retries name the same destination.");
+    }
+    const sameTarget = !options.new && mapping && (draftId ? draftId === mapping.draftId : options.slug?.toLowerCase() === mapping.slug);
+    const expectedVersion = options.ifVersion !== undefined ? parseVersion(options.ifVersion)
+      : sameTarget ? mapping.latestVersionNumber : undefined;
+    if (expectedVersion && !draftId && !options.slug) throw new CliError("--if-version needs an existing draft.");
+    const gitMetadata = collectGitMetadata(source.dir);
+    const project = options.project || (options.repo === undefined ? process.env.POSTPLAN_PROJECT : undefined);
+    if (options.repo !== undefined) {
+      const parts = options.repo.split("/");
+      if (parts.length !== 2 || !validRepo(parts[0], parts[1], "github.com")) {
+        throw new CliError("Use --repo owner/name.");
+      }
+      if (gitMetadata.repoHost !== "github.com" ||
+          options.repo.toLowerCase() !== `${gitMetadata.repoOrg}/${gitMetadata.repoName}`.toLowerCase()) {
+        Object.assign(gitMetadata, { gitBranch: null, gitCommitSha: null, gitCommitSubject: null, gitDirty: null });
+      }
+      Object.assign(gitMetadata, { repoOrg: parts[0], repoName: parts[1], repoHost: "github.com", repoExplicit: true });
+    } else if (!gitMetadata.repoName && gitMetadata.gitDirty === null && !project && !draftId) {
+      // A scratch file can belong to the calling repo. Do not claim that its
+      // contents came from the checkout's branch or commit.
+      const remote = parseRemote(git(["config", "--local", "--get", "remote.origin.url"], process.cwd()));
+      if (remote.host) Object.assign(gitMetadata, { repoOrg: remote.org, repoName: remote.name, repoHost: remote.host });
+    }
+    const visibility = options.private ? "private" : options.public ? "public"
+      : mapping?.visibility === "private" ? "private" : undefined;
     const payload = {
       ...source.body,
       filename: source.filename,
       draftId,
+      expectedVersion,
+      visibility: visibility || undefined,
       slug: options.slug,
       description: options.description,
       metadata: {
-        ...collectGitMetadata(source.dir),
+        ...gitMetadata,
+        project,
+        harness: options.harness ?? (process.env.POSTPLAN_HARNESS?.trim() || undefined),
+        model: options.model ?? (process.env.POSTPLAN_MODEL?.trim() || undefined),
+        sourceThread: options.thread || currentThread(),
         ...collectCiMetadata(),
         cliVersion: VERSION,
         ...(source.body.html ? { fileSha256: sha256(source.body.html) } : {})
       }
     };
 
-    const { ok, status, body } = await requestJson(`${apiUrl}/api/uploads`, {
-      apiKey,
-      body: payload,
-      timeoutMs: 300_000
+    if (!options.json) {
+      console.error(visibility === "private" ? "Uploading a private draft." :
+        draftId || options.slug ? "Updating a draft keeps its visibility. New drafts are public." :
+          "Uploading a public draft. Anyone with the link can read every version.");
+    }
+    const pending = pendingUpload(apiUrl, apiKey, source.resolved, payload, options);
+    payload.operationId = pending.id;
+    const { ok, status, body } = await requestJson(`${apiUrl}/api/v2/uploads`, {
+      apiKey, body: payload, timeoutMs: 300_000
     });
 
     if (!ok) {
@@ -148,12 +195,18 @@ program
       const hint = staleMapping
         ? "\nThe saved draft for this path belongs to another account or was deleted. Re-run with --new to publish a new draft."
         : "";
-      if (options.json) {
-        printJson({ ok: false, status, error: body.error || null, errors: body.errors || [], issues: body.issues || [] });
-        process.exitCode = 1;
-        return;
+      if (status >= 400 && status < 500 && status !== 408 && status !== 429) pending.finish();
+      const error = apiError(status, body, `Upload rejected (HTTP ${status}): ${serverErrorMessage(body)}${hint}`);
+      if (body.code === "version_conflict" && /^[a-z0-9]{12}$/.test(body.draftId) && expectedVersion &&
+          Number.isSafeInteger(body.currentVersion) && body.currentVersion > expectedVersion) {
+        error.report.diffCommand = `postplan diff ${body.draftId} ${expectedVersion} ${body.currentVersion} --json` +
+          (apiUrl === DEFAULT_API_URL ? "" : ` --api-url ${shellQuote(apiUrl)}`);
       }
-      throw new CliError(`Upload rejected (HTTP ${status}): ${serverErrorMessage(body)}${hint}`);
+      throw error;
+    }
+    if (body?.ok !== true || !/^[a-z0-9]{12}$/.test(body.draftId) || !Number.isSafeInteger(body.versionNumber) || !body.publicUrl ||
+        (visibility && body.visibility !== visibility)) {
+      throw new NetworkError("Missing or inconsistent upload receipt. Retry this command.");
     }
 
     const receipt = {
@@ -161,8 +214,12 @@ program
       // Servers before receipts sent no `created`; fall back to what was asked.
       action: (body.created ?? !draftId) ? "created" : body.unchanged ? "unchanged" : "updated",
       draftId: body.draftId,
+      operationId: pending.id,
+      visibility: body.visibility || "public",
       slug: body.slug || null,
       versionNumber: body.versionNumber,
+      harness: body.harness ?? null,
+      model: body.model ?? null,
       url: body.publicUrl,
       rawUrl: body.rawUrl,
       versionUrl: body.versionUrl,
@@ -175,7 +232,8 @@ program
       updateCommand: [
         "postplan upload",
         shellQuote(source.resolved),
-        `--draft ${body.draftId}`,
+        `--draft ${body.draftId} --if-version ${body.versionNumber}`,
+        body.visibility === "private" ? "--private" : null,
         apiUrl === DEFAULT_API_URL ? null : `--api-url ${shellQuote(apiUrl)}`
       ]
         .filter(Boolean)
@@ -197,10 +255,16 @@ program
         slug: receipt.slug,
         publicUrl: receipt.url,
         rawUrl: receipt.rawUrl,
-        latestVersionNumber: receipt.versionNumber
+        latestVersionNumber: receipt.versionNumber,
+        visibility: receipt.visibility
       });
     } catch (error) {
       console.error(`Warning: published, but could not save the local draft mapping: ${error.message}`);
+    }
+    try {
+      pending.finish();
+    } catch (error) {
+      console.error(`Warning: could not remove pending upload record: ${error.message}`);
     }
   });
 
@@ -230,6 +294,16 @@ program
       report = offlineReport(source, error);
     }
 
+    if (!report.ok) {
+      if (report.status === 401 && source) {
+        const local = validateUpload(source.body.files || [{ path: "index.html", html: source.body.html }]);
+        report.markupOk = local.ok;
+        report.issues = local.issues;
+      }
+      report.code = report.offline ? "network" : errorCode(report.status || 422);
+      Object.assign(report, recovery(report.code));
+      report.error = report.networkError || report.errors?.[0] || report.slug?.message || "Not ready.";
+    }
     report = { cliVersion: VERSION, apiUrl, path: source?.resolved || null, ...report };
     if (options.json) {
       printJson(report);
@@ -241,15 +315,15 @@ program
 
 program
   .command("list")
+  .option("--search <query>", "Search project, title, harness, model, headings, and page text")
   .description("List the drafts published to your account.")
   .option("--api-url <url>", "Override the default Postplan API base URL")
   .option("--json", "Print the raw JSON response")
   .action(async (options) => {
     const { apiUrl, apiKey } = readAuth(options.apiUrl);
-    const { ok, body } = await requestJson(`${apiUrl}/api/drafts`, { apiKey });
-    if (!ok) {
-      throw new CliError(body.error || "Failed to list drafts.");
-    }
+    const params = options.search ? `?q=${encodeURIComponent(options.search)}` : "";
+    const { ok, body, status } = await requestJson(`${apiUrl}/api/drafts${params}`, { apiKey });
+    if (!ok) throw apiError(status, body);
 
     const drafts = body.drafts || [];
 
@@ -259,7 +333,7 @@ program
     }
 
     if (!drafts.length) {
-      console.log("No drafts yet. Publish one with: postplan upload <file>");
+      console.log(options.search ? "No matching drafts." : "No drafts yet. Publish one with: postplan upload <file>");
       return;
     }
 
@@ -272,7 +346,11 @@ program
 
       console.log(`${draft.favorite ? "★ " : ""}${draft.title || "Untitled Draft"}`);
       console.log(`  ${repo} · ${version} · ${count} · updated ${timeAgo(draft.updatedAt)}${disabled}`);
-      console.log(`  ${draft.publicUrl}`);
+      console.log(`  ${draft.match?.url || draft.publicUrl} · ${draft.visibility || "public"}`);
+      if (draft.project) console.log(`  Project: ${draft.project}`);
+      if (draft.harness || draft.model) console.log("  " + [draft.harness, draft.model].filter(Boolean).join(" · "));
+      if (draft.match) console.log(`  ${draft.match.snippet}`);
+      if (draft.sourceThread) console.log(`  Thread: ${draft.sourceThread}`);
       if (draft.description) {
         console.log(`  ${draft.description}`);
       }
@@ -298,21 +376,26 @@ program
 
 program
   .command("download")
+  .option("--version <number>", "Download this version instead of the latest")
   .argument("<draft>", DRAFT_ARGUMENT)
   .option("--json", "Print the download receipt as JSON")
   .option("--api-url <url>", "Override the default Postplan API base URL")
   .description(
-    "Save a draft's latest HTML to a new file (a folder for multi-page drafts) to edit and upload again."
+    "Save the requested version of a draft to a new file (a folder for multi-page drafts) to edit and upload again."
   )
   .action(async (input, options) => {
     const { apiUrl, apiKey } = readAuth(options.apiUrl, { requireApiKey: false });
-    const ref = parseDraftRef(input, apiUrl);
+    const { ref, version } = draftTarget(input, apiUrl, options.version);
     const { ok, status, body } = await requestJson(
-      `${apiUrl}/api/drafts/${encodeURIComponent(ref)}/source`,
+      `${apiUrl}/api/drafts/${encodeURIComponent(ref)}/source${version ? "?version=" + version : ""}`,
       { apiKey, timeoutMs: 120_000 }
     );
     if (!ok) {
-      throw new CliError(`Download failed (HTTP ${status}): ${body.error || "unknown error"}`);
+      throw apiError(status, body, `Download failed (HTTP ${status}): ${body.error || "unknown error"}`);
+    }
+    if (version && body.versionNumber !== version) throw new CliError("The server returned a different version. No files written.");
+    if (!/^[a-z0-9]{12}$/.test(body.draftId) || (body.slug && !/^[a-z0-9-]+$/.test(body.slug))) {
+      throw new CliError("Server returned an invalid draft name.");
     }
 
     // Never overwrite: "<name>-v3.html", then "<name>-v3-2.html", and so on.
@@ -321,17 +404,17 @@ program
       path.resolve(`${body.slug || body.draftId}-v${body.versionNumber}${multiPage ? "" : ".html"}`)
     );
     if (multiPage) {
-      fs.mkdirSync(target);
+      fs.mkdirSync(target, { mode: 0o700 });
       for (const page of body.pages) {
         const file = path.resolve(target, page.path);
         if (!file.startsWith(target + path.sep)) {
           throw new CliError(`Refusing to write a page outside ${target}: ${page.path}`);
         }
         fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, page.html);
+        fs.writeFileSync(file, page.html, { flag: "wx", mode: 0o600 });
       }
     } else {
-      fs.writeFileSync(target, body.pages[0].html, { flag: "wx" });
+      fs.writeFileSync(target, body.pages[0].html, { flag: "wx", mode: 0o600 });
     }
 
     // Only the owner can update the draft. Anyone else's upload of this copy
@@ -343,12 +426,15 @@ program
       title: body.title,
       versionNumber: body.versionNumber,
       owned: body.owned,
+      ...(body.owned && { harness: body.harness ?? null, model: body.model ?? null }),
+      visibility: body.visibility || "public",
       path: target,
       pages: body.pages.map((page) => page.path),
       uploadCommand: [
         "postplan upload",
         shellQuote(path.relative(process.cwd(), target)),
-        body.owned ? `--draft ${body.draftId}` : "--new",
+        body.owned ? `--draft ${body.draftId} --if-version ${body.versionNumber}` : "--new",
+        body.visibility === "private" ? "--private" : null,
         apiUrl === DEFAULT_API_URL ? null : `--api-url ${shellQuote(apiUrl)}`
       ]
         .filter(Boolean)
@@ -371,7 +457,8 @@ program
         saveDraftMapping(apiUrl, target, {
           draftId: body.draftId,
           slug: body.slug,
-          latestVersionNumber: body.versionNumber
+          latestVersionNumber: body.versionNumber,
+          visibility: body.visibility || "public"
         });
       } catch (error) {
         console.error(`Warning: could not save the local draft mapping: ${error.message}`);
@@ -379,21 +466,207 @@ program
     }
   });
 
-program.exitOverride();
+for (const action of ["private", "disable", "share", "shares", "revoke"]) {
+  const command = program.command(action)
+    .argument(action === "revoke" ? "<share-id>" : "<draft>", action === "revoke" ? "Share ID" : DRAFT_ARGUMENT)
+    .option("--json", "Print JSON")
+    .option("--api-url <url>", "Override the API base URL")
+    .description({
+      private: "Restrict a draft and its history to its owner.",
+      disable: "Disable all links to a draft, including shares.",
+      share: "Share a single version of a private draft.",
+      shares: "List active share IDs for a private draft.",
+      revoke: "Revoke a version share link."
+    }[action]);
+  if (action === "share") command.option("--days <days>", "Expire in 1 to 365 days").option("--version <number>");
+  command.action(async (input, options) => {
+    const { apiUrl, apiKey } = readAuth(options.apiUrl);
+    const { ref, version } = action === "revoke" ? { ref: input } : draftTarget(input, apiUrl, options.version);
+    if (version && ["disable", "private"].includes(action)) {
+      throw new CliError("This affects every version. Supply the draft ID or its unpinned URL.");
+    }
+    const id = encodeURIComponent(ref);
+    const endpoint = action === "revoke" ? `shares/${id}/revoke` :
+      `drafts/${id}/${action === "share" ? "shares" : action}`;
+    const result = await requestJson(`${apiUrl}/api/${endpoint}`, {
+      apiKey, body: action === "shares" ? undefined : {
+        version, days: action === "share" ? parseVersion(options.days ?? "7") : undefined
+      }
+    });
+    if (!result.ok) throw apiError(result.status, result.body);
+    if (options.json || action === "shares") printJson(result.body);
+    else if (action === "share") console.log(`Anyone with this link can read v${result.body.version}: ${result.body.url}\nExpires: ${result.body.expiresAt || "never"}\nRevoke: postplan revoke ${result.body.id}`);
+    else console.log("Done.");
+  });
+}
 
+program.command("diff")
+  .description("Show source changes between two versions of a draft.")
+  .argument("<draft>", DRAFT_ARGUMENT)
+  .argument("<from>", "Earlier version")
+  .argument("<to>", "Later version")
+  .option("--json", "Print changed pages and lines as JSON")
+  .option("--api-url <url>", "Override the API base URL")
+  .action(async (input, from, to, options) => {
+    const { apiUrl, apiKey } = readAuth(options.apiUrl, { requireApiKey: false });
+    const { ref, version } = draftTarget(input, apiUrl);
+    if (version && version !== parseVersion(from) && version !== parseVersion(to)) {
+      throw new CliError("The pinned URL must name one of the two versions.");
+    }
+    const result = await requestJson(`${apiUrl}/changes/${ref}/${parseVersion(from)}/${parseVersion(to)}`, { apiKey, timeoutMs: 120_000 });
+    if (!result.ok) throw apiError(result.status, result.body);
+    if (options.json) return printJson(result.body);
+    if (!result.body.changes.length) console.log("The HTML is identical.");
+    for (const file of result.body.changes) {
+      console.log(`${file.path} · ${file.status}`);
+      if (!file.hunks) console.log("Preview unavailable. Download both versions to compare this page.");
+      for (const hunk of file.hunks || []) {
+        console.log(`@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`);
+        console.log(hunk.lines.join("\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ""));
+      }
+    }
+  });
+
+const compare = program.command("compare").description("Collect proposals and record a versioned decision.");
+for (const action of ["create", "add", "pick", "show"]) {
+  const command = compare.command(action)
+    .option("--json", "Print JSON")
+    .option("--api-url <url>", "Override the API base URL");
+  if (action === "create") {
+    command.argument("<title>").argument("[drafts...]").option("--public", "Allow anyone to see this comparison");
+  } else {
+    command.argument("<comparison>", "Comparison ID or URL");
+    if (action === "add") command.argument("<draft>", DRAFT_ARGUMENT).option("--version <number>");
+    if (action === "pick") command.argument("<letter>").requiredOption("--version <number>", "Version you reviewed");
+  }
+  command.action(async (...args) => {
+    const options = command.opts();
+    const { apiUrl, apiKey } = readAuth(options.apiUrl, { requireApiKey: action !== "show" });
+    const [input, value] = args;
+    let endpoint = "/api/comparisons";
+    let body;
+    if (action === "create") {
+      body = { title: input, isPublic: Boolean(options.public), entries: value.map(item => draftTarget(item, apiUrl)) };
+    } else {
+      const id = input.includes("://") ? new URL(input).pathname.match(/^\/c\/([a-zA-Z0-9]+)\/?$/)?.[1] : input;
+      if (!id || !/^[a-zA-Z0-9]+$/.test(id)) throw new CliError("Invalid comparison ID or URL.");
+      endpoint += "/" + id;
+      if (action !== "show") {
+        endpoint += "/" + action;
+        body = action === "add" ? draftTarget(value, apiUrl, options.version) : { letter: value, version: parseVersion(options.version) };
+      }
+    }
+    const result = await requestJson(apiUrl + endpoint, { apiKey, body });
+    if (!result.ok) throw apiError(result.status, result.body);
+    const board = result.body;
+    if (options.json) return printJson(board);
+    console.log(`${board.title} · ${board.isPublic ? "public" : "private"}\n${board.url}`);
+    for (const entry of board.entries) {
+      console.log(`${entry.letter}  ${entry.unavailable ? "Unavailable" : entry.title + " · v" + entry.version + " · " + entry.url}`);
+      if (entry.pickedUrl) console.log(`   Picked v${entry.pickedVersion}: ${entry.pickedUrl}`);
+    }
+  });
+}
+
+let stage = "input";
+for (const group of [program, authCommand, compare]) {
+  group.hook("preSubcommand", (parent, child) => {
+    stage = parent === program ? child.name() : `${parent.name()} ${child.name()}`;
+  });
+}
 program.parseAsync(process.argv).catch((error) => {
-  if (error instanceof CliError) {
-    console.error(error.message);
-    process.exit(1);
+  if (error instanceof CommanderError && error.exitCode === 0) return;
+  if (jsonOutput) {
+    const code = error instanceof CommanderError ? "invalid_input" :
+      error instanceof NetworkError ? "network" : error.code || "invalid_input";
+    printJson({ ok: false, code, ...recovery(code),
+      error: error.message, ...error.report });
+  } else if (!(error instanceof CommanderError)) {
+    console.error(error.message || error);
   }
-
-  if (error.code === "commander.helpDisplayed" || error.code === "commander.version") {
-    process.exit(0);
-  }
-
-  console.error(error.message || error);
-  process.exit(1);
+  process.exitCode = 1;
 });
+
+function recovery(code) {
+  if (code === "version_conflict") return { stage, retryable: false, advice: "Compare versions, download the latest, and reconcile your edits." };
+  if (["network", "rate_limit", "server"].includes(code) && ["check", "upload", "list", "diff", "download", "shares", "compare show"].includes(stage)) {
+    return { stage, retryable: true, advice: "Wait and retry the same command with unchanged input." };
+  }
+  return { stage, retryable: false };
+}
+
+function errorCode(status) {
+  return ({ 401: "authentication", 403: "forbidden", 404: "not_found", 408: "network", 409: "conflict",
+    413: "too_large", 422: "validation", 429: "rate_limit" })[status] || (status >= 500 ? "server" : "request");
+}
+
+function apiError(status, body, message) {
+  return Object.assign(new CliError(message || body.error || `HTTP ${status}`), {
+    code: body.code || errorCode(status),
+    report: { status, errors: body.errors || [], issues: body.issues || [],
+      currentVersion: body.currentVersion, expectedVersion: body.expectedVersion, draftId: body.draftId, changesUrl: body.changesUrl }
+  });
+}
+
+function parseVersion(value) {
+  if (!/^[1-9]\d{0,8}$/.test(value)) throw new CliError(`Invalid positive number: ${value}`);
+  return Number(value);
+}
+
+function draftTarget(input, apiUrl, versionFlag) {
+  const ref = parseDraftRef(input, apiUrl);
+  if (!/^[a-z0-9-]+$/.test(ref)) throw new CliError("Invalid draft ID or slug.");
+  let pathname = "";
+  if (input.includes("://")) {
+    const url = new URL(input);
+    pathname = url.hostname.startsWith(ref + ".") ? url.pathname : url.pathname.replace(/^\/d\/[^/]+/, "");
+  }
+  const version = /^\/v(?:\/|$)/.test(pathname) ? parseVersion(pathname.split("/")[2]) : undefined;
+  if (versionFlag !== undefined && version && version !== parseVersion(versionFlag)) {
+    throw new CliError("URL and --version name different versions.");
+  }
+  return { ref, version: versionFlag === undefined ? version : parseVersion(versionFlag) };
+}
+
+function currentThread() {
+  if (process.env.POSTPLAN_THREAD) return process.env.POSTPLAN_THREAD;
+  const thread = process.env.T3CODE_THREAD_ID;
+  if (!thread) return;
+  try {
+    const home = process.env.T3CODE_BASE_DIR || path.join(os.homedir(), ".t3");
+    const environment = fs.readFileSync(path.join(home, "userdata", "environment-id"), "utf8").trim();
+    return `t3-thread://v2/${environment}/${encodeURIComponent(thread)}`;
+  } catch {
+    return undefined;
+  }
+}
+
+// Publish a complete pending record atomically. Lost responses (including --new)
+// reuse the key, while the next deliberate create after a receipt gets a new key.
+function pendingUpload(apiUrl, apiKey, file, payload, options) {
+  if (options.operationId) return { id: options.operationId, finish() {} };
+  const key = sha256(JSON.stringify([apiUrl, sha256(apiKey), file, options.new, options.project, options.thread,
+    ...(options.repo || options.harness || options.model ? [options.repo, options.harness, options.model] : []),
+    { ...payload, metadata: undefined }]));
+  const directory = path.join(POSTPLAN_DIR, "pending");
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const record = path.join(directory, key);
+  const id = randomUUID();
+  const temporary = record + "." + id;
+  fs.writeFileSync(temporary, JSON.stringify({ id, metadata: payload.metadata }), { flag: "wx", mode: 0o600 });
+  try {
+    fs.linkSync(temporary, record);
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  } finally {
+    fs.unlinkSync(temporary);
+  }
+  const pending = JSON.parse(fs.readFileSync(record, "utf8"));
+  payload.metadata = pending.metadata;
+  return { id: pending.id, finish() {
+    if (readJson(record, null)?.id === pending.id) fs.rmSync(record, { force: true });
+  }};
+}
 
 function readAuth(apiUrlOverride, { requireApiKey = true } = {}) {
   const config = readJson(CONFIG_PATH, {});
@@ -407,7 +680,7 @@ function readAuth(apiUrlOverride, { requireApiKey = true } = {}) {
   const apiKey = process.env.POSTPLAN_API_KEY || credentials.apiKey;
 
   if (requireApiKey && !apiKey) {
-    throw new CliError("Missing API key. Run: postplan auth login");
+    throw Object.assign(new CliError("Missing API key. Run: postplan auth login"), { code: "authentication" });
   }
 
   return { apiUrl, apiKey };
@@ -415,13 +688,13 @@ function readAuth(apiUrlOverride, { requireApiKey = true } = {}) {
 
 async function setFavorite(input, options, favorite) {
   const { apiUrl, apiKey } = readAuth(options.apiUrl);
-  const ref = parseDraftRef(input, apiUrl);
-  const { ok, body } = await requestJson(`${apiUrl}/api/drafts/${encodeURIComponent(ref)}/favorite`, {
+  const { ref } = draftTarget(input, apiUrl);
+  const { ok, status, body } = await requestJson(`${apiUrl}/api/drafts/${encodeURIComponent(ref)}/favorite`, {
     apiKey,
     body: { favorite }
   });
   if (!ok) {
-    throw new CliError(body.error || "Failed to update favorites.");
+    throw apiError(status, body);
   }
   console.log(favorite ? `Added ${ref} to favorites.` : `Removed ${ref} from favorites.`);
 }
@@ -436,9 +709,9 @@ function parseDraftRef(input, apiUrl) {
   } catch {
     throw new CliError(`Not a valid URL: ${input}`);
   }
-  const apexMatch = url.pathname.match(/^\/d\/([^/]+)/);
-  if (apexMatch) return apexMatch[1].toLowerCase();
   const apiHost = new URL(apiUrl).hostname;
+  const apexMatch = url.pathname.match(/^\/d\/([^/]+)/);
+  if (apexMatch && [apiHost, "postplan.dev"].includes(url.hostname)) return apexMatch[1].toLowerCase();
   if (url.hostname.endsWith(`.${apiHost}`)) {
     return url.hostname.slice(0, -(apiHost.length + 1));
   }
@@ -570,7 +843,7 @@ function readUploadSource(target) {
 // Unreachable servers throw NetworkError, so callers can tell "could not
 // reach Postplan" apart from "Postplan rejected this".
 async function requestJson(url, { apiKey, body, timeoutMs = 30_000 } = {}) {
-  const headers = { "User-Agent": `postplan/${VERSION}` };
+  const headers = { "User-Agent": `postplan/${VERSION}`, Accept: "application/json" };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
 
@@ -641,11 +914,13 @@ function printReceipt(receipt) {
     unchanged: `Unchanged: this content is already version ${receipt.versionNumber}`
   }[receipt.action];
   console.log(headline);
+  console.log(receipt.visibility === "private" ? "Private: owner only" : "Public: anyone with the URL can read this draft and its history.");
   console.log(`URL: ${receipt.url}`);
   console.log(`Raw HTML: ${receipt.rawUrl}`);
   if (receipt.versionUrl) console.log(`Version URL: ${receipt.versionUrl}`);
   console.log(`Draft ID: ${receipt.draftId}`);
   console.log(`Version: ${receipt.versionNumber}`);
+  if (receipt.harness || receipt.model) console.log([receipt.harness, receipt.model].filter(Boolean).join(" · "));
   if (receipt.pages) console.log(`Pages: ${receipt.pages.map((page) => page.path).join(", ")}`);
   console.log(`Account: ${receipt.account}`);
   console.log(`Update: ${receipt.updateCommand}`);
@@ -708,14 +983,13 @@ function writeJson(file, value, mode = 0o600) {
 }
 
 function collectGitMetadata(cwd) {
-  const repoRoot = git(["rev-parse", "--show-toplevel"], cwd);
-  const remote = git(["config", "--get", "remote.origin.url"], cwd);
+  const remote = git(["config", "--local", "--get", "remote.origin.url"], cwd);
   const parsedRemote = parseRemote(remote);
   const status = git(["status", "--porcelain"], cwd);
 
   return {
-    repoOrg: parsedRemote.org || inferOrgFromRoot(repoRoot),
-    repoName: parsedRemote.name || (repoRoot ? path.basename(repoRoot) : null),
+    repoOrg: parsedRemote.org || null,
+    repoName: parsedRemote.name || null,
     repoHost: parsedRemote.host || null,
     gitBranch: git(["rev-parse", "--abbrev-ref", "HEAD"], cwd),
     gitCommitSha: git(["rev-parse", "HEAD"], cwd),
@@ -762,7 +1036,7 @@ function parseRemote(remote) {
   if (!remote) return {};
 
   const cleaned = remote.replace(/\.git$/, "");
-  const sshMatch = cleaned.match(/^[^@]+@([^:]+):([^/]+)\/(.+)$/);
+  const sshMatch = cleaned.match(/^[^@/:]+@([^:]+):([^/]+)\/(.+)$/);
   if (sshMatch) {
     return { host: sshMatch[1], org: sshMatch[2], name: path.basename(sshMatch[3]) };
   }
@@ -770,24 +1044,14 @@ function parseRemote(remote) {
   try {
     const url = new URL(cleaned);
     const parts = url.pathname.split("/").filter(Boolean);
-    if (parts.length >= 2) {
+    if (["http:", "https:", "ssh:", "git:"].includes(url.protocol) && url.hostname && parts.length >= 2) {
       return { host: url.hostname, org: parts[0], name: parts.at(-1) };
     }
   } catch {
-    // Fall through to path parsing.
-  }
-
-  const parts = cleaned.split("/").filter(Boolean);
-  if (parts.length >= 2) {
-    return { org: parts.at(-2), name: parts.at(-1) };
+    // A local path is not a repository identity.
   }
 
   return {};
-}
-
-function inferOrgFromRoot(repoRoot) {
-  if (!repoRoot) return null;
-  return path.basename(path.dirname(repoRoot));
 }
 
 function sha256(value) {

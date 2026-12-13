@@ -1,3 +1,4 @@
+import { backfillSearch } from "./search.js";
 import { createApp } from "./api.js";
 import { config } from "./config.js";
 import { ensureBootstrapApiKey, initDb } from "./db.js";
@@ -10,6 +11,7 @@ async function main() {
 
   const app = createApp();
   app.listen(config.port, () => {
+    backfillSearch().catch(error => console.error("Search backfill failed", error.name));
     console.log(`Postplan listening on port ${config.port}`);
   });
 }

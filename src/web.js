@@ -1,10 +1,15 @@
+import express from "express";
+import { fileURLToPath } from "node:url";
+import { libraryPage } from "./dashboard.js";
+import { createShare, listShares, revokeShare, restrictDraft } from "./access.js";
+import { listComparisons, readComparison, createComparison, changeComparison } from "./comparisons.js";
 import { config } from "./config.js";
 import { findOrCreateAccountForIdentity, pool } from "./db.js";
 import { newInternalId } from "./ids.js";
 import { clientIp } from "./client-ip.js";
 import { createRateLimiter } from "./rate-limit.js";
 import { randomToken, sha256 } from "./crypto.js";
-import { getAccountDraftWithVersions, listAccountDrafts, setDraftFavorite } from "./drafts.js";
+import { getAccountDraftWithVersions, listAccountDrafts, loadDashboardSnippets, setDraftFavorite } from "./drafts.js";
 import { getDraftRefFromHost, getHomeUrl, getRequestBaseUrl } from "./public-url.js";
 import { buildAuthorizeUrl, buildPkce, exchangeCode, verifyIdToken } from "./shoo.js";
 import {
@@ -13,12 +18,16 @@ import {
   createAuthStateCookie,
   createSessionCookie,
   readAuthState,
-  readSession
+  readSession,
+  previewCookie
 } from "./web-auth.js";
 import {
   renderAuthError,
   renderCliAuth,
   renderCliAuthKey,
+  renderActionError,
+  renderComparison,
+  renderShare,
   renderDashboard,
   renderDraftDetail,
   renderSignIn
@@ -29,6 +38,17 @@ import {
 // the 404 handler so a draft origin can never serve dashboard UI.
 export function registerWebRoutes(app) {
   const web = [onlyApex, requireConfigured];
+  app.get("/assets/geist-latin.woff2", onlyApex, (req, res) => {
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    res.sendFile("geist-latin.woff2", { root: fileURLToPath(new URL("./assets/", import.meta.url)) });
+  });
+  const ownerPost = [...web, express.urlencoded({ extended: false }), (req, res, next) => {
+    if (req.get("origin") !== new URL(webOrigin()).origin) return res.sendStatus(403);
+    const session = readSession(req);
+    if (!session) return res.redirect(303, "/dashboard");
+    req.accountId = session.accountId;
+    next();
+  }];
   const keyMintRateLimit = createRateLimiter({
     windowMs: Number(process.env.KEY_MINT_RATE_LIMIT_WINDOW_MS || 3_600_000),
     max: Number(process.env.KEY_MINT_RATE_LIMIT_MAX || 10),
@@ -113,6 +133,7 @@ export function registerWebRoutes(app) {
       });
 
       res.append("Set-Cookie", createSessionCookie(account));
+      res.append("Set-Cookie", previewCookie(null));
       res.redirect(safeNextPath(authState.next));
     } catch (error) {
       next(error);
@@ -121,6 +142,7 @@ export function registerWebRoutes(app) {
 
   app.post("/auth/sign-out", onlyApex, (req, res) => {
     res.append("Set-Cookie", clearSessionCookie());
+    res.append("Set-Cookie", previewCookie(null));
     res.redirect("/");
   });
 
@@ -128,12 +150,20 @@ export function registerWebRoutes(app) {
     try {
       const session = readSession(req);
       if (!session) {
-        return res.type("html").send(renderSignIn({ next: "/dashboard" }));
+        return res.type("html").send(renderSignIn({ next: req.originalUrl }));
       }
-      const drafts = await listAccountDrafts(session.accountId, {
-        requestBaseUrl: getRequestBaseUrl(req)
-      });
-      res.type("html").send(renderDashboard({ session, drafts }));
+      const params = req.query;
+      const query = typeof params.q === "string" && !["new", "comparisons"].includes(params.view)
+        ? params.q.trim().slice(0, 250) : "";
+      const requestBaseUrl = getRequestBaseUrl(req);
+      const [drafts, comparisons, results] = await Promise.all([
+        listAccountDrafts(session.accountId, { requestBaseUrl }),
+        listComparisons(session.accountId),
+        query ? listAccountDrafts(session.accountId, { requestBaseUrl, query, deferSnippets: true }) : undefined
+      ]);
+      const model = libraryPage({ session, drafts, results, query, comparisons, params });
+      if (query) await loadDashboardSnippets(session.accountId, query, model.range);
+      res.type("html").send(renderDashboard(model));
     } catch (error) {
       next(error);
     }
@@ -143,7 +173,7 @@ export function registerWebRoutes(app) {
     try {
       const session = readSession(req);
       if (!session) {
-        return res.type("html").send(renderSignIn({ next: "/dashboard" }));
+        return res.type("html").send(renderSignIn({ next: req.originalUrl }));
       }
       const result = await getAccountDraftWithVersions(session.accountId, req.params.draftId, {
         requestBaseUrl: getRequestBaseUrl(req)
@@ -153,7 +183,8 @@ export function registerWebRoutes(app) {
         renderDraftDetail({
           session,
           draft: result.draft,
-          versions: result.versions
+          versions: result.versions,
+          shares: result.draft.visibility === "private" ? await listShares(session.accountId, result.draft.draftId) : []
         })
       );
     } catch (error) {
@@ -161,20 +192,68 @@ export function registerWebRoutes(app) {
     }
   });
 
-  // Star toggles on the dashboard. POST + SameSite=Lax session cookie keeps
-  // cross-site requests out, like key revocation below.
+  app.post("/dashboard/drafts/:id/share", ...ownerPost, async (req, res) => {
+    const share = await createShare(req.accountId, req.params.id, Number(req.body.version),
+      req.body.days ? Number(req.body.days) : null, webOrigin());
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.type("html").send(renderShare(share, req.params.id));
+  });
+  app.post("/dashboard/drafts/:id/revoke", ...ownerPost, async (req, res) => {
+    await revokeShare(req.accountId, req.body.share);
+    res.redirect(303, "/dashboard/drafts/" + encodeURIComponent(req.params.id));
+  });
+  for (const action of ["private", "disable"]) {
+    app.post(`/dashboard/drafts/:id/${action}`, ...ownerPost, async (req, res) => {
+      await restrictDraft(req.accountId, req.params.id, action);
+      res.redirect(303, "/dashboard/drafts/" + encodeURIComponent(req.params.id));
+    });
+  }
+
+  app.post("/dashboard/comparisons", ...ownerPost, async (req, res) => {
+    const entries = [req.body.draft].flat().filter(Boolean).map(value => {
+      // Honor the revision shown in the picker even if another agent just edited it.
+      const [ref, number] = value.split("@");
+      return { ref, version: number === undefined ? undefined : Number(number) };
+    });
+    const id = await createComparison(req.accountId, {
+      title: req.body.title, isPublic: req.body.public === "on", entries
+    });
+    res.redirect(303, "/c/" + id);
+  });
+  app.get("/c/:id", onlyApex, async (req, res) => {
+    const session = readSession(req);
+    const comparison = await readComparison(req.params.id, session?.accountId, getRequestBaseUrl(req)).catch(error => {
+      if (error.statusCode === 404 && !session) return null;
+      throw error;
+    });
+    if (!comparison) return res.status(404).type("html").send(renderSignIn({ next: req.path }));
+    if (comparison.owner && !comparison.isPublic) res.append("Set-Cookie", previewCookie(session.accountId));
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.vary("Cookie");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    res.type("html").send(renderComparison(comparison, session));
+  });
+  app.post("/c/:id/:action", ...ownerPost, async (req, res) => {
+    const { ref, letter, versionId, version } = req.body;
+    await changeComparison(req.accountId, req.params.id, req.params.action,
+      { ref, letter, versionId, version: version ? Number(version) : undefined });
+    res.redirect(303, "/c/" + encodeURIComponent(req.params.id));
+  });
+
+  app.use(["/dashboard", "/c"], (error, req, res, next) => {
+    if (error.statusCode < 400 || error.statusCode >= 500 || !error.statusCode) return next(error);
+    res.status(error.statusCode).type("html").send(renderActionError(error.message));
+  });
+
   for (const [action, favorite] of [["favorite", true], ["unfavorite", false]]) {
-    app.post(`/dashboard/drafts/:draftId/${action}`, ...web, async (req, res, next) => {
-      try {
-        const session = readSession(req);
-        if (!session) {
-          return res.type("html").send(renderSignIn({ next: "/dashboard" }));
-        }
-        await setDraftFavorite(session.accountId, req.params.draftId, favorite);
-        res.redirect("/dashboard");
-      } catch (error) {
-        next(error);
-      }
+    app.post(`/dashboard/drafts/:draftId/${action}`, ...ownerPost, async (req, res) => {
+      const id = await setDraftFavorite(req.accountId, req.params.draftId, favorite);
+      if (req.accepts(["html", "json"]) === "json") return res.status(id ? 200 : 404).json({ ok: Boolean(id), favorite });
+      const referrer = req.get("referer");
+      const previous = referrer && URL.canParse(referrer) ? new URL(referrer) : null;
+      const query = previous?.origin === new URL(webOrigin()).origin && previous.pathname === "/dashboard" ? previous.search : "";
+      res.redirect("/dashboard" + query);
     });
   }
 
