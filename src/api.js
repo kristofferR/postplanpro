@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import express from "express";
 import { randomToken, sha256 } from "./crypto.js";
-import { config } from "./config.js";
+import { config, uploadMaxBytes } from "./config.js";
 import {
   FLAGS,
   findApiKeyByToken,
@@ -623,18 +623,15 @@ function uploadCapabilities(req) {
   const signedIn = req.isAuthenticatedUpload;
   const flags = signedIn ? req.auth.flags || [] : [];
   const { limits } = config;
-  let maxBytes = limits.anonymousBytes;
-  if (signedIn) {
-    maxBytes = flags.includes(FLAGS.largeUploads) ? limits.largeBytes : limits.accountBytes;
-  }
+  const fullAccess = signedIn && config.fullAccessAccountIds.includes(req.auth.account_id);
   return {
     signedIn,
     flags,
-    maxBytes,
+    maxBytes: uploadMaxBytes({ signedIn, largeUploads: flags.includes(FLAGS.largeUploads), fullAccess }),
     maxPages: signedIn ? limits.maxPages : 1,
     inlineScripts: signedIn,
     customUrls: flags.includes(FLAGS.customUrls),
-    fullAccess: signedIn && config.fullAccessAccountIds.includes(req.auth.account_id)
+    fullAccess
   };
 }
 

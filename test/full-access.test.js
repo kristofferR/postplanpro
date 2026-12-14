@@ -51,3 +51,12 @@ test("the viewer carries the draft as inert data in an opaque-origin frame", () 
   assert.ok(!FULL_ACCESS_SANDBOX.includes("allow-same-origin"));
   assert.match(html, /<a href="\/d\/abc123def456\/v\/1">1<\/a><strong>2<\/strong><a href="\/d\/abc123def456\/v\/3">3<\/a>/);
 });
+
+test("full-access accounts get their own upload limit; others keep theirs", async () => {
+  const { uploadMaxBytes } = await import("../src/config.js");
+  const limits = { anonymousBytes: 1, accountBytes: 2, largeBytes: 3, fullAccessBytes: 4 };
+  assert.equal(uploadMaxBytes({ signedIn: false, fullAccess: false }, limits), 1);
+  assert.equal(uploadMaxBytes({ signedIn: true, largeUploads: false, fullAccess: false }, limits), 2);
+  assert.equal(uploadMaxBytes({ signedIn: true, largeUploads: true, fullAccess: false }, limits), 3);
+  assert.equal(uploadMaxBytes({ signedIn: true, largeUploads: false, fullAccess: true }, limits), 4);
+});

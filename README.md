@@ -132,6 +132,7 @@ Optional service variables:
 - `MAX_HTML_BYTES` - anonymous upload limit (default 512 KiB).
 - `MAX_ACCOUNT_HTML_BYTES` - signed-in upload limit (default 4 MiB).
 - `MAX_LARGE_HTML_BYTES` - limit for accounts with the `large-uploads` flag (default 16 MiB).
+- `MAX_FULL_ACCESS_HTML_BYTES` - limit for accounts in `POSTPLAN_FULL_ACCESS_ACCOUNTS` (default 512 MiB). It replaces the other limits for those accounts.
 - `MAX_PAGES_PER_UPLOAD` - pages per signed-in folder upload (default 50).
 - `UPLOAD_IP_RATE_LIMIT_WINDOW_MS`
 - `UPLOAD_IP_RATE_LIMIT_MAX`
