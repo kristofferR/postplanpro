@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,7 +16,9 @@ async function startCli(t, respond) {
   const server = createServer(async (req, res) => {
     if (req.url === "/api/me") {
       const accountId = req.headers.authorization === "Bearer other" ? "another" : "owner";
-      return res.end(JSON.stringify({ accountId }));
+      const reply = () => res.end(JSON.stringify({ accountId }));
+      if (!server.emit("account", reply)) reply();
+      return;
     }
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -35,7 +37,7 @@ async function startCli(t, respond) {
     return promisify(execFile)(process.execPath,
       [cli, "upload", "plan.html", "--json", ...flags], { cwd: home, env });
   }
-  return { uploads, publish, env };
+  return { uploads, publish, env, home, server };
 }
 
 test("replacement keys recover pending uploads only for the same account", async t => {
@@ -87,7 +89,7 @@ test("an explicit operation replay cannot replace a newer private binding with a
   assert.equal(uploads[3].draftId, privateId);
 });
 
-for (const code of ["source_unavailable", "target_unavailable"]) {
+for (const code of ["source_unavailable", "target_unavailable", "visibility_conflict"]) {
   test(`retrying --new after a rebind preserves the operation and prevents public edits on ${code}`, async t => {
     await checkUnavailableCopy(t, code);
   });
@@ -99,7 +101,7 @@ async function checkUnavailableCopy(t, code) {
     if (upload.copyFrom?.includes("1".repeat(26))) {
       if (code === "target_unavailable") return res.writeHead(409).end(JSON.stringify({ code }));
       return res.writeHead(409).end(JSON.stringify({
-        code, currentVisibility: "private",
+        code, currentVisibility: code === "visibility_conflict" ? "public" : "private",
         committed: { operationId: upload.operationId, draftId: "2".repeat(26), versionNumber: 1 }
       }));
     }
@@ -108,7 +110,7 @@ async function checkUnavailableCopy(t, code) {
       publicUrl: "https://plans.example/d/test", visibility: upload.visibility === "public" ? "public" : "private"
     }));
   });
-  await publish("Plan", "--new", "--private");
+  await publish("Plan", "--new", code === "visibility_conflict" ? "--public" : "--private");
   await assert.rejects(publish("Plan", "--new"));
   await publish("Plan", "--new", "--public");
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -125,6 +127,95 @@ async function checkUnavailableCopy(t, code) {
   await publish("Private edit");
   assert.equal(uploads.at(-1).draftId, "6".repeat(26));
 }
+
+test("a lost public reply can be recovered explicitly after an audience block", async t => {
+  const original = "a".repeat(26);
+  const recovered = "b".repeat(26);
+  const { uploads, publish } = await startCli(t, (upload, res, count) => {
+    if (count === 2) return res.destroy();
+    if (count === 3) return res.writeHead(409).end(JSON.stringify({ code: "target_unavailable" }));
+    res.end(JSON.stringify({ ok: true, draftId: count === 1 ? original : recovered,
+      versionNumber: 1, replayed: count === 4, publicUrl: "https://plans.example/d/test", visibility: "public" }));
+  });
+  await publish("Original");
+  await assert.rejects(publish("Public", "--new", "--public"));
+  await assert.rejects(publish("Unavailable", "--new", "--operation-id", "deleted-operation-id"));
+  await assert.rejects(publish("Edit"), e => JSON.parse(e.stdout).code === "audience_required");
+  await publish("Public", "--new", "--public");
+  assert.equal(uploads[3].operationId, uploads[1].operationId);
+  await publish("Edit");
+  assert.equal(uploads[4].draftId, recovered);
+});
+
+test("a public reply already in flight cannot clear a newer audience block", async t => {
+  const received = new EventEmitter();
+  const { uploads, publish } = await startCli(t, (upload, res, count) => {
+    if (count === 3) return res.writeHead(409).end(JSON.stringify({ code: "target_unavailable" }));
+    const reply = () => res.end(JSON.stringify({ ok: true, draftId: String(count).repeat(26),
+      versionNumber: 1, publicUrl: "https://plans.example/d/test", visibility: "public" }));
+    if (count === 2) received.emit("upload", reply);
+    else reply();
+  });
+  await publish("Original");
+  const delayed = publish("Public", "--new", "--public");
+  const [reply] = await once(received, "upload");
+  await assert.rejects(publish("Unavailable", "--new", "--operation-id", "deleted-operation-id"),
+    e => JSON.parse(e.stdout).code === "target_unavailable");
+  reply();
+  await delayed;
+  await assert.rejects(publish("Edit"), e => JSON.parse(e.stdout).code === "audience_required");
+  assert.equal(uploads.length, 3);
+});
+
+test("a failed local save keeps the committed receipt and blocks accidental public uploads", async t => {
+  const privateId = "p".repeat(26);
+  const { home, uploads, publish } = await startCli(t, (upload, res, count) => {
+    // Make the binding directory unwritable after the request reaches the server.
+    if (count === 1) writeFileSync(join(home, ".postplan", "drafts"), "");
+    res.end(JSON.stringify({ ok: true, draftId: privateId, versionNumber: 1,
+      publicUrl: "https://plans.example/d/test", visibility: "private", replayed: count === 2 }));
+  });
+  await assert.rejects(publish("Private", "--new", "--private"), error => {
+    const report = JSON.parse(error.stdout);
+    assert.equal(report.code, "mapping_failed");
+    assert.equal(report.ok, false);
+    assert.equal(report.committed.draftId, privateId);
+    assert.equal(report.committed.operationId, uploads[0].operationId);
+    assert.match(report.committed.updateCommand, /--private/);
+    return true;
+  });
+  unlinkSync(join(home, ".postplan", "drafts"));
+  await assert.rejects(publish("Edit"), e => JSON.parse(e.stdout).code === "audience_required");
+  assert.equal(uploads.length, 1);
+  await publish("Private", "--new", "--private");
+  assert.equal(uploads[1].operationId, uploads[0].operationId);
+  await publish("Edit");
+  assert.equal(uploads[2].draftId, privateId);
+});
+
+test("an edit paused at account lookup cannot use a public binding after private recovery", async t => {
+  const privateId = "p".repeat(26);
+  const { home, uploads, publish, server } = await startCli(t, (upload, res, count) => {
+    res.end(JSON.stringify({ ok: true, draftId: upload.draftId || (count === 1 ? "a".repeat(26) : privateId),
+      versionNumber: 1, publicUrl: "https://plans.example/d/test", visibility: count === 1 ? "public" : "private" }));
+  });
+  await publish("Public");
+  const drafts = join(home, ".postplan", "drafts");
+  const lock = join(drafts, readdirSync(drafts)[0] + ".lock");
+  writeFileSync(lock, "");
+  await assert.rejects(publish("Private", "--new", "--private"), e => JSON.parse(e.stdout).code === "mapping_failed");
+  unlinkSync(lock);
+
+  const lookup = once(server, "account");
+  const edit = publish("Edit");
+  const [resume] = await lookup;
+  await publish("Private", "--new", "--private");
+  resume();
+  await assert.rejects(edit, e => JSON.parse(e.stdout).code === "binding_changed");
+  assert.equal(uploads.length, 3);
+  await publish("Edit");
+  assert.equal(uploads[3].draftId, privateId);
+});
 
 test("a lost receipt survives a rollback and a newer edit without rewinding the binding", async t => {
   const draftId = "a".repeat(26);
