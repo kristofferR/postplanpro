@@ -23,6 +23,28 @@ after(async () => {
 const { createShare, resolveShare, restrictDraft } = await import("../src/access.js");
 await initDb();
 
+test("a writable rollback cannot shadow a permanent draft URL with a custom slug", async () => {
+  await ensureBootstrapApiKey();
+  const id = "d".repeat(26);
+  const slug = "s".repeat(26);
+  // Simulate a pre-upgrade slug, then install the new schema over it.
+  await db.query("DROP TRIGGER reserve_draft_ids ON drafts");
+  await db.query("INSERT INTO drafts (id, account_id, title, slug) VALUES ('legacy', 'acct_bootstrap', 'Old', $1)", [slug]);
+  await initDb();
+  await db.query("UPDATE drafts SET slug = $1 WHERE id = 'legacy'", [slug]);
+  const insert = (id, slug) => db.query(
+    "INSERT INTO drafts (id, account_id, title, slug) VALUES ($1, 'acct_bootstrap', 'Plan', $2)", [id, slug]);
+  await insert(id, "regular-slug");
+  const conflict = { code: "23505", constraint: "drafts_slug_idx" };
+  await assert.rejects(insert("another", id), conflict);
+  await assert.rejects(db.query("UPDATE drafts SET slug = $1 WHERE id = 'legacy'", [id]), conflict);
+  await assert.rejects(insert(slug, null), conflict);
+  for (const [ref, expected] of [[id, id], [slug, "legacy"]]) {
+    const { rows } = await db.query("SELECT id FROM drafts WHERE id = $1 OR slug = $1", [ref]);
+    assert.deepEqual(rows, [{ id: expected }]);
+  }
+});
+
 test("an owner disable during rollback permanently closes existing shares", async () => {
   await pool.query(`
     INSERT INTO accounts (id, name) VALUES ('owner', 'Owner');
@@ -64,11 +86,36 @@ test("receipt recovery checks inherited privacy and reports a committed upload s
     return body;
   }
   const first = await upload("implicit-upload-id", {});
+  assert.equal(first.replayed, false);
+  assert.equal((await upload(first.operationId, {})).replayed, true);
   const other = await upload("private-upload-id", { visibility: "private" });
   const conflict = await upload(first.operationId, { visibility: "inherit", copyFrom: [other.draftId] }, 409);
   assert.equal(conflict.code, "visibility_conflict");
   assert.equal(conflict.committed.draftId, first.draftId);
   assert.equal(conflict.currentVisibility, "public");
+  await restrictDraft("acct_bootstrap", other.draftId, "disable");
+  const source = { visibility: "inherit", copyFrom: [other.draftId] };
+  const unavailable = await upload(first.operationId, source, 409);
+  assert.equal(unavailable.code, "source_unavailable");
+  assert.equal(unavailable.committed.operationId, first.operationId);
+  assert.equal(unavailable.committed.versionId, first.versionId);
+  assert.equal(unavailable.currentVisibility, "public");
+  const fresh = await upload("fresh-unavailable-id", source, 409);
+  assert.equal(fresh.code, "source_unavailable");
+  assert.equal(fresh.committed, undefined);
+
+  await restrictDraft("acct_bootstrap", first.draftId, "private");
+  await restrictDraft("acct_bootstrap", first.draftId, "disable");
+  for (const fields of [source, {}]) {
+    const disabled = await upload(first.operationId, fields, 409);
+    assert.equal(disabled.code, "target_unavailable");
+    assert.equal(disabled.committed.versionId, first.versionId);
+    assert.equal(disabled.currentVisibility, "private");
+  }
+  await pool.query("UPDATE drafts SET deleted_at = now() WHERE id = $1", [first.draftId]);
+  const deleted = await upload(first.operationId, {}, 409);
+  assert.equal(deleted.code, "target_unavailable");
+  assert.equal(deleted.committed, undefined);
 
   const explicit = await upload("explicit-public-id", { visibility: "public" });
   await restrictDraft("acct_bootstrap", explicit.draftId, "private");

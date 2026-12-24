@@ -524,15 +524,26 @@ async function handleUpload(req, res, next) {
 
       const existingDraft = slugDraft || drafts.find(d => d.id === targetId);
       if (!existingDraft && targetId) {
-        if (saved) throw httpError(409, "The original upload was deleted. No new draft was created.");
+        if (saved) throw httpError(409, "The original upload was deleted. No new draft was created.", { code: "target_unavailable" });
         throw httpError(404, "Draft not found.", { code: "not_found" });
       }
 
-      if (existingDraft?.access_disabled || (existingDraft?.disabled_at && !existingDraft.is_private)) throw httpError(409, "Draft is disabled.");
+      // A refused replay still acknowledges the original write. Only report it
+      // after verifying the operation, owner and non-deleted target under lock.
+      function replayConflict(code, reason) {
+        const currentVisibility = existingDraft.is_private ? "private" : "public";
+        return httpError(409, `Upload already committed to ${saved.draftId} v${saved.versionNumber}. ${reason} No new upload was made.`,
+          { code, committed: { ...saved, operationId }, currentVisibility });
+      }
+      if (existingDraft?.access_disabled || (existingDraft?.disabled_at && !existingDraft.is_private)) {
+        if (saved) throw replayConflict("target_unavailable", "The draft is disabled.");
+        throw httpError(409, "Draft is disabled.");
+      }
       let requested = visibility;
       for (const id of sources) {
         const source = drafts.find(d => d.id === id);
         if (!source || source.access_disabled || (source.disabled_at && !source.is_private)) {
+          if (saved) throw replayConflict("source_unavailable", "Cannot verify the original draft's visibility.");
           throw httpError(409, "Cannot verify the original draft's visibility. Choose --private or --public explicitly.",
             { code: "source_unavailable" });
         }
@@ -541,13 +552,10 @@ async function handleUpload(req, res, next) {
       const isPrivate = existingDraft ? Boolean(existingDraft.is_private) : requested === "private";
       const currentVisibility = isPrivate ? "private" : "public";
       if (requested && requested !== currentVisibility) {
-        if (saved) {
-          throw httpError(409, `Upload already committed to ${saved.draftId} v${saved.versionNumber}. The draft is currently ${currentVisibility}. No new upload was made.`,
-            { code: "visibility_conflict", committed: { ...saved, operationId }, currentVisibility });
-        }
+        if (saved) throw replayConflict("visibility_conflict", `The draft is currently ${currentVisibility}.`);
         throw httpError(409, "Visibility mismatch. Use the privacy controls or publish a separate draft with --new.");
       }
-      if (saved) return { ...saved, slug: existingDraft.slug, visibility: currentVisibility };
+      if (saved) return { ...saved, slug: existingDraft.slug, visibility: currentVisibility, replayed: true };
       const currentVersion = existingDraft?.current_version_id
         ? (
             await client.query(
@@ -657,7 +665,7 @@ async function handleUpload(req, res, next) {
           [accountId, operationId, fingerprint, receipt]
         );
       }
-      return receipt;
+      return { ...receipt, replayed: false };
     });
 
     const urlOptions = {

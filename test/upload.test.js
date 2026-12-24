@@ -14,6 +14,10 @@ async function startCli(t, respond) {
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const uploads = [];
   const server = createServer(async (req, res) => {
+    if (req.url === "/api/me") {
+      const accountId = req.headers.authorization === "Bearer other" ? "another" : "owner";
+      return res.end(JSON.stringify({ accountId }));
+    }
     let body = "";
     for await (const chunk of req) body += chunk;
     const upload = JSON.parse(body);
@@ -31,14 +35,73 @@ async function startCli(t, respond) {
     return promisify(execFile)(process.execPath,
       [cli, "upload", "plan.html", "--json", ...flags], { cwd: home, env });
   }
-  return { uploads, publish };
+  return { uploads, publish, env };
 }
 
-test("retrying --new keeps its ID and privacy sources after another upload rebinds the path", async t => {
+test("replacement keys recover pending uploads only for the same account", async t => {
+  const { uploads, publish, env } = await startCli(t, (upload, res, count) => {
+    if (count <= 2) return res.destroy();
+    res.end(JSON.stringify({ ok: true, draftId: "a".repeat(26), versionNumber: 1, publicUrl: "https://plans.example/d/test" }));
+  });
+  await assert.rejects(publish("Plan", "--new"));
+  env.POSTPLAN_API_KEY = "other";
+  await assert.rejects(publish("Plan", "--new"));
+  env.POSTPLAN_API_KEY = "replacement";
+  await publish("Plan", "--new");
+  assert.notEqual(uploads[1].operationId, uploads[0].operationId);
+  assert.equal(uploads[2].operationId, uploads[0].operationId);
+});
+
+test("a committed copy now private keeps the next edit off the old public draft", async t => {
+  const privateId = "p".repeat(26);
+  const { uploads, publish } = await startCli(t, (upload, res, count) => {
+    if (count === 2) return res.destroy();
+    if (count === 3) return res.writeHead(409).end(JSON.stringify({
+      code: "visibility_conflict", currentVisibility: "private",
+      committed: { operationId: upload.operationId, draftId: privateId, versionNumber: 1, visibility: "public" }
+    }));
+    res.end(JSON.stringify({ ok: true, draftId: upload.draftId || "a".repeat(26), versionNumber: 1,
+      visibility: count === 1 ? "public" : "private", publicUrl: "https://plans.example/d/test" }));
+  });
+  await publish("Original");
+  await assert.rejects(publish("Copy", "--new", "--public"));
+  await assert.rejects(publish("Copy", "--new", "--public"), e => JSON.parse(e.stdout).currentVisibility === "private");
+  await publish("Edit");
+  assert.equal(uploads[2].operationId, uploads[1].operationId);
+  assert.equal(uploads[3].draftId, privateId);
+  assert.equal(uploads[3].expectedVersion, 1);
+});
+
+test("an explicit operation replay cannot replace a newer private binding with a public one", async t => {
+  const privateId = "p".repeat(26);
+  const { uploads, publish } = await startCli(t, (upload, res, count) => {
+    const isPublic = upload.visibility === "public";
+    res.end(JSON.stringify({ ok: true, draftId: isPublic ? "a".repeat(26) : privateId, versionNumber: 1,
+      visibility: isPublic ? "public" : "private", replayed: count === 3, publicUrl: "https://plans.example/d/test" }));
+  });
+  const args = ["Original", "--new", "--public", "--operation-id", "explicit-operation-id"];
+  await publish(...args);
+  await publish("Private", "--new", "--private");
+  await publish(...args);
+  await publish("Edit");
+  assert.equal(uploads[3].draftId, privateId);
+});
+
+for (const code of ["source_unavailable", "target_unavailable"]) {
+  test(`retrying --new after a rebind preserves the operation and prevents public edits on ${code}`, async t => {
+    await checkUnavailableCopy(t, code);
+  });
+}
+
+async function checkUnavailableCopy(t, code) {
   const { uploads, publish } = await startCli(t, (upload, res, count) => {
     if (count === 2) return res.destroy();
     if (upload.copyFrom?.includes("1".repeat(26))) {
-      return res.writeHead(409).end(JSON.stringify({ code: "source_unavailable", error: "Choose an audience." }));
+      if (code === "target_unavailable") return res.writeHead(409).end(JSON.stringify({ code }));
+      return res.writeHead(409).end(JSON.stringify({
+        code, currentVisibility: "private",
+        committed: { operationId: upload.operationId, draftId: "2".repeat(26), versionNumber: 1 }
+      }));
     }
     res.end(JSON.stringify({
       ok: true, draftId: String(count).repeat(26), versionNumber: 1,
@@ -49,15 +112,19 @@ test("retrying --new keeps its ID and privacy sources after another upload rebin
   await assert.rejects(publish("Plan", "--new"));
   await publish("Plan", "--new", "--public");
   for (let attempt = 0; attempt < 2; attempt++) {
-    await assert.rejects(publish("Plan", "--new"), e => JSON.parse(e.stdout).code === "source_unavailable");
+    await assert.rejects(publish("Plan", "--new"), e => JSON.parse(e.stdout).code === code);
     const retry = uploads.at(-1);
     assert.equal(retry.operationId, uploads[1].operationId);
     assert.equal(retry.visibility, "inherit");
     assert.deepEqual(retry.copyFrom, ["1".repeat(26), "3".repeat(26)]);
   }
+  await assert.rejects(publish("Private edit"), e => JSON.parse(e.stdout).code === "audience_required");
+  assert.equal(uploads.length, 5);
   await publish("Plan", "--new", "--private");
   assert.equal(uploads.at(-1).visibility, "private");
-});
+  await publish("Private edit");
+  assert.equal(uploads.at(-1).draftId, "6".repeat(26));
+}
 
 test("a lost receipt survives a rollback and a newer edit without rewinding the binding", async t => {
   const draftId = "a".repeat(26);

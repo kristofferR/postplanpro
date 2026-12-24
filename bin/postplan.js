@@ -181,10 +181,16 @@ program
       }
     };
 
-    const binding = { draftId: mapping?.draftId, latestVersionNumber: mapping?.latestVersionNumber };
-    const pending = pendingUpload(apiUrl, apiKey, source.resolved, payload, options, binding);
+    const binding = { draftId: mapping?.draftId, latestVersionNumber: mapping?.latestVersionNumber,
+      unresolvedOperation: mapping?.unresolvedOperation };
+    const pending = await pendingUpload(apiUrl, apiKey, source.resolved, payload, options, binding);
     payload.operationId = pending.id;
     const { draftId, expectedVersion, visibility } = payload;
+    if (binding.unresolvedOperation && !visibility && pending.id !== binding.unresolvedOperation) {
+      if (!pending.recovered) pending.finish();
+      throw Object.assign(new CliError("A previous upload could not be recovered safely. Choose --private or --public explicitly."),
+        { code: "audience_required" });
+    }
     const original = pending.binding ?? binding;
     // Another upload can rebind the path while a receipt is missing. Keep the
     // original operation ID and respect the privacy of both drafts on retry.
@@ -206,13 +212,29 @@ program
     if (!ok) {
       const missingDraft = status === 404 && body.code === "not_found";
       const missingEndpoint = status === 404 && !missingDraft;
+      const unavailable = status === 409 && body.code === "target_unavailable";
       const hint = missingDraft && draftId && !options.draft
         ? "\nThe saved draft for this path belongs to another account or was deleted. Re-run with --new to publish a new draft."
         : missingEndpoint ? "\nRetry this command when the server supports v2 uploads." : "";
       // A refusal during recovery cannot tell us that the first attempt failed.
-      if (!pending.recovered && !missingEndpoint && !body.committed && body.code !== "source_unavailable" &&
+      if (!pending.recovered && !missingEndpoint && !unavailable && !body.committed && body.code !== "source_unavailable" &&
           status >= 400 && status < 500 && status !== 408 && status !== 429) pending.finish();
       const error = apiError(status, body, `Upload rejected (HTTP ${status}): ${serverErrorMessage(body)}${hint}`);
+      const saved = body.committed;
+      const privateCopy = status === 409 && body.currentVisibility === "private" && saved?.operationId === pending.id &&
+        isDraftId(saved.draftId) && Number.isSafeInteger(saved.versionNumber) && saved.versionNumber > 0;
+      if (unavailable || privateCopy) {
+        // Only a verified, active private copy is safe to adopt. Otherwise
+        // preserve the binding and require an audience for subsequent edits.
+        const entry = body.code === "visibility_conflict"
+          ? { draftId: saved.draftId, latestVersionNumber: saved.versionNumber, visibility: "private" }
+          : { unresolvedOperation: pending.id };
+        try {
+          await saveDraftMapping(apiUrl, source.resolved, entry, {});
+        } catch (cause) {
+          error.message += `\nCould not protect the local draft mapping: ${cause.message}. Specify the draft and audience for future edits.`;
+        }
+      }
       if (body.code === "version_conflict" && isDraftId(body.draftId) && expectedVersion &&
           Number.isSafeInteger(body.currentVersion) && body.currentVersion > expectedVersion) {
         error.report.diffCommand = `${cliCommand} diff ${body.draftId} ${expectedVersion} ${body.currentVersion} --json` +
@@ -266,6 +288,9 @@ program
     }
 
     try {
+      // An explicit ID can be replayed on a different machine. Only a known
+      // fresh write can claim that its starting binding was the current one.
+      const baseline = options.operationId && body.replayed !== false ? {} : original;
       await saveDraftMapping(apiUrl, source.resolved, {
         draftId: receipt.draftId,
         slug: receipt.slug,
@@ -273,7 +298,7 @@ program
         rawUrl: receipt.rawUrl,
         latestVersionNumber: receipt.versionNumber,
         visibility: receipt.visibility
-      }, original);
+      }, baseline);
     } catch (error) {
       console.error(`Warning: published, but could not save the local draft mapping: ${error.message}`);
     }
@@ -655,22 +680,32 @@ function currentThread() {
 
 // Publish a complete pending record atomically. Lost responses (including --new)
 // reuse the key, while the next deliberate create after a receipt gets a new key.
-function pendingUpload(apiUrl, apiKey, file, payload, options, binding) {
+async function pendingUpload(apiUrl, apiKey, file, payload, options, binding) {
   if (options.operationId) return { id: options.operationId, finish() {} };
-  const keyFor = (visibility, target = payload) => sha256(JSON.stringify([apiUrl, sha256(apiKey), file, options.new, options.project, options.thread,
+  // Upload operations belong to an account, even after its key is revoked.
+  const { ok, status, body } = await requestJson(`${apiUrl}/api/me`, { apiKey });
+  if (!ok) throw apiError(status, body);
+  if (typeof body?.accountId !== "string" || !body.accountId) throw new NetworkError("Missing account ID. Retry this command.");
+  const keyFor = (visibility, target = payload, scope = sha256(apiKey)) => sha256(JSON.stringify([apiUrl, scope, file, options.new, options.project, options.thread,
     ...(options.repo || options.harness || options.model ? [options.repo, options.harness, options.model] : []),
     { ...payload, draftId: target.draftId, expectedVersion: target.expectedVersion, visibility, metadata: undefined }]));
   const directory = path.join(POSTPLAN_DIR, "pending");
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   // Identify the command before applying defaults from a mutable path binding.
-  const key = keyFor(payload.visibility, {
+  const target = {
     draftId: options.draft || null,
     expectedVersion: options.ifVersion === undefined ? undefined : payload.expectedVersion
-  });
-  const record = path.join(directory, key + ".pending");
+  };
+  const entries = fs.readdirSync(directory);
+  const key = keyFor(payload.visibility, target, ["account", body.accountId]);
+  let record = path.join(directory, key + ".pending");
+  if (entries.length && !entries.includes(key + ".pending")) {
+    const previous = keyFor(payload.visibility, target) + ".pending";
+    if (entries.includes(previous)) record = path.join(directory, previous);
+  }
   // The old CLI included automatic privacy in the key. The path's current
   // binding cannot tell us which key it used before a lost response.
-  const hasLegacy = fs.readdirSync(directory).some(name => /^[a-f0-9]{64}$/.test(name));
+  const hasLegacy = entries.some(name => /^[a-f0-9]{64}$/.test(name));
   const legacy = hasLegacy && legacyUpload(keyFor(payload.visibility));
   const privateCopy = hasLegacy && !payload.visibility && legacyUpload(keyFor("private"));
   const saved = privateCopy || legacy;
@@ -893,6 +928,13 @@ async function saveDraftMapping(apiUrl, file, entry, original) {
   try {
     if (original) {
       const current = findDraftMapping(apiUrl, file);
+      if (entry.unresolvedOperation) {
+        if (current?.visibility !== "private") writeJson(binding, { ...current, ...entry, apiUrl, file });
+        return;
+      }
+      // A public reply already in flight when recovery blocked this path
+      // cannot clear the block on behalf of a later, explicit choice.
+      if (current?.unresolvedOperation && current.unresolvedOperation !== original.unresolvedOperation && entry.visibility !== "private") return;
       const sameDraft = current?.draftId === entry.draftId;
       if (sameDraft && entry.latestVersionNumber < current.latestVersionNumber) return;
       const unchanged = current?.draftId === original.draftId && current?.latestVersionNumber === original.latestVersionNumber;

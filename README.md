@@ -13,6 +13,8 @@ Kris's fork of [Postplan](https://www.npmjs.com/package/postplan) for a self-hos
 
 New draft IDs use 26 random lowercase letters and digits. Existing 12-character IDs, version URLs and custom slugs still work. **Use this fork's CLI** (`node bin/postplan.js` after `bun install`). The stock 0.0.15 CLI rejects longer IDs in upload receipts and downloads.
 
+The database reserves both ID formats for new writes, even if an older server is temporarily restored. Existing slugs made of 26 letters and digits can stay on their original drafts. Once removed, they cannot be claimed as slugs again.
+
 When copying a file previously published on this machine to the same API, the CLI asks the server to check the original draft's current visibility. A private draft stays private even with `--new`. Pass `--public` explicitly to publish a public copy. If the original is unavailable, choose `--private` or `--public`. A file without a local binding defaults to public.
 
 Anyone who knows a public URL or guesses a custom slug can read the draft and its history. For sensitive content use `--private` and share a single version with `postplan share`. Draft responses request no indexing and suppress the referrer. Keep URLs out of access logs, especially `/s/` tokens.
@@ -102,9 +104,10 @@ Clients that change existing HTML must supply the base version. Upgrade older cl
 
 A JSON receipt includes the live URL, version URL, ID, visibility, operation ID, and content hash. Use the live URL to follow changes. Cite the version URL to record a decision. On failure, check the exit status and JSON `code`, `stage`, `error`, and `retryable` fields.
 
-- **Lost response.** Repeat the same command with the same file contents. The CLI remembers the pending operation ID, draft and base version, even if another upload changes the file's binding. If the server was rolled back, retry once it supports v2 again. Recovery keeps a newer base version and protects a recovered private file from being bound to a public draft.
-- **Visibility conflict.** When the upload already committed but the current audience conflicts with the request, the server returns HTTP 409. The CLI's JSON includes the original receipt in `committed` and the draft's current audience in `currentVisibility`. Retrying keeps the same operation ID. Check the draft before intentionally publishing another copy.
-- **Cross-machine retries.** Choose a unique `--operation-id` of 16 to 128 letters, digits, underscores or hyphens. Use an explicit target (`--new`, `--draft`, or `--slug`). Reuse the same ID, file contents, target, base version, description, and audience.
+- **Lost response.** Repeat the same command with the same file contents. The CLI checks `/api/me` and remembers the pending operation ID, draft and base version per account. A replacement key for the same account can recover the upload. If the server was rolled back, retry once it supports v2 again.
+- **Conflicting audience.** If the upload committed, HTTP 409 includes the original receipt in `committed` and the destination's current audience in `currentVisibility`. If the owner made a public copy private, the CLI protects subsequent edits from going to the previous public draft.
+- **Unavailable drafts.** The server refuses retries when the source is unavailable or the destination was disabled or deleted. It returns the committed receipt unless the destination was deleted. If a private copy's source or the destination itself is unavailable, the CLI keeps the existing binding and blocks automatic public edits locally with `audience_required`. Check the draft before choosing `--private` or `--public`.
+- **Cross-machine retries.** Choose a unique `--operation-id` of 16 to 128 letters, digits, underscores or hyphens. Use an explicit target (`--new`, `--draft`, or `--slug`). Reuse the same ID, file contents, target, base version, description, and audience. Replaying a public receipt leaves a newer private binding in place.
 - **Repository.** The CLI reads the file's Git remote. For a new scratch file outside Git, it can use the calling directory's remote. Use `--repo owner/name` to choose a GitHub repository explicitly. Later edits from other checkouts keep the saved tag.
 - **Project.** Use `--project` or `POSTPLAN_PROJECT` to group drafts under a custom label and `--description` for context. The CLI can capture the originating T3 Code thread automatically or from `--thread` or `POSTPLAN_THREAD`. Only the owner sees the thread link.
 - **Agent.** Add `--harness "Claude Code" --model "Claude Opus 5.5"` to an upload, or set `POSTPLAN_HARNESS` and `POSTPLAN_MODEL`. Either tag can be omitted. Use the verified names of the tools that wrote this version. These self-reported tags appear only to the owner, including in search, version history and JSON receipts. Uploading identical content keeps the original author tags. A new version starts with no tags unless you supply them.
@@ -222,7 +225,7 @@ The upload API returns both `publicUrl` and `rawUrl`, and the CLI prints the raw
 - `https://postplan.dev/d/<draft-id>/raw`
 - `https://postplan.dev/d/<draft-id>/v/<n>/raw`
 
-A custom URL slug works anywhere a draft ID does (`https://q3-plan.postplan.dev/`, `https://postplan.dev/d/q3-plan/raw`). Deleting a draft frees its slug.
+A custom URL slug works anywhere a draft ID does (`https://q3-plan.postplan.dev/`, `https://postplan.dev/d/q3-plan/raw`). Deleting a draft frees its slug unless it matches a reserved ID format.
 
 Pages of a multi-page draft are served below the draft root, by file name or clean URL: `/details.html` and `/details` serve `details.html`, and `/docs/` serves `docs/index.html`. `/v/<n>/details` pins a version. Bare directory URLs such as `/docs` or `/d/<draft-id>` redirect to add a trailing slash, so relative links between pages resolve. Page paths cannot start with `v`, `raw`, `api`, or `healthz`.
 

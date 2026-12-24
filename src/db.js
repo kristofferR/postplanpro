@@ -1,7 +1,7 @@
 import pg from "pg";
 import { config, requireEnv } from "./config.js";
 import { sha256 } from "./crypto.js";
-import { newInternalId } from "./ids.js";
+import { DRAFT_ID_PATTERN, newInternalId } from "./ids.js";
 
 const { Pool } = pg;
 export const publicUploadAuth = {
@@ -148,6 +148,22 @@ export async function initDb() {
     ALTER TABLE drafts ADD COLUMN IF NOT EXISTS favorited_at TIMESTAMPTZ;
     ALTER TABLE accounts ADD COLUMN IF NOT EXISTS flags TEXT[] NOT NULL DEFAULT '{}';
     CREATE UNIQUE INDEX IF NOT EXISTS drafts_slug_idx ON drafts(slug);
+    -- Older servers allow 26-character slugs and look up IDs and slugs
+    -- interchangeably. Grandfather unchanged slugs, but never overlap them.
+    CREATE OR REPLACE FUNCTION reserve_draft_ids() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF (NEW.slug ~ '${DRAFT_ID_PATTERN.source}' AND (TG_OP = 'INSERT' OR NEW.slug IS DISTINCT FROM OLD.slug))
+        OR (TG_OP = 'INSERT' AND EXISTS (SELECT 1 FROM drafts WHERE slug = NEW.id)) THEN
+        RAISE EXCEPTION 'Custom URL conflicts with a draft ID'
+          USING ERRCODE = '23505', CONSTRAINT = 'drafts_slug_idx';
+      END IF;
+      RETURN NEW;
+    END;
+    $$;
+    DROP TRIGGER IF EXISTS reserve_draft_ids ON drafts;
+    CREATE TRIGGER reserve_draft_ids
+      BEFORE INSERT OR UPDATE OF slug ON drafts FOR EACH ROW
+      EXECUTE FUNCTION reserve_draft_ids();
     -- Private drafts also set disabled_at so old releases fail closed on rollback.
     ALTER TABLE drafts ADD COLUMN IF NOT EXISTS is_private BOOLEAN NOT NULL DEFAULT false;
     ALTER TABLE drafts ADD COLUMN IF NOT EXISTS access_disabled BOOLEAN NOT NULL DEFAULT false;
