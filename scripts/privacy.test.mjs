@@ -4,6 +4,7 @@ import { after, test } from "node:test";
 import { S3Client } from "@aws-sdk/client-s3";
 import { PGlite } from "@electric-sql/pglite";
 import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
+import { sha256 } from "../src/crypto.js";
 
 const db = await PGlite.create();
 const socket = new PGLiteSocketServer({ db, host: "127.0.0.1", port: 0 });
@@ -99,9 +100,14 @@ test("receipt recovery checks inherited privacy and reports a committed upload s
   const absent = await upload("implicit-upload-id", {}, 409, "/replay");
   assert.equal(absent.code, "audience_required");
   assert.equal(writes.mock.callCount(), 0);
-  const first = await upload("implicit-upload-id", {});
+  const first = await upload("implicit-upload-id", {}, 201, "/");
   assert.equal(first.replayed, false);
   assert.equal((await upload(first.operationId, {}, 201, "/replay")).replayed, true);
+  // Earlier servers recorded the literal request path, including a trailing slash.
+  const previous = sha256(JSON.stringify(["/api/v2/uploads/", null, null, null, null, first.contentHash, null]));
+  await pool.query("UPDATE upload_operations SET fingerprint = $1 WHERE operation_id = $2", [previous, first.operationId]);
+  assert.equal((await upload(first.operationId, {}, 201, "/replay")).versionId, first.versionId);
+  assert.equal((await upload(first.operationId, { visibility: "public" }, 409, "/replay")).code, "operation_conflict");
   const other = await upload("private-upload-id", { visibility: "private" });
   const edit = await upload("private-update-id", {
     draftId: other.draftId, expectedVersion: 1, html: "<!doctype html><title>Edited</title>"

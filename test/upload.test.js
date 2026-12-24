@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -216,6 +216,126 @@ test("an ordinary edit cannot post to a public draft during a private upload", a
   }
   await publish("Edit");
   assert.equal(uploads.at(-1).draftId, "p".repeat(26));
+});
+
+test("a gateway error after a private commit keeps edits off the old public draft", async t => {
+  const { uploads, publish } = await startCli(t, (upload, res, count) => {
+    if (count === 2) return res.writeHead(502).end("Bad gateway");
+    res.end(JSON.stringify({ ok: true, draftId: count === 1 ? "a".repeat(26) : "p".repeat(26),
+      versionNumber: 1, visibility: count === 1 ? "public" : "private", replayed: count === 3,
+      publicUrl: "https://plans.example/d/test" }));
+  });
+  await publish("Public");
+  await assert.rejects(publish("Private", "--new", "--private"), e => JSON.parse(e.stdout).status === 502);
+  await assert.rejects(publish("Edit"), e => JSON.parse(e.stdout).code === "audience_required");
+  assert.equal(uploads.length, 2);
+  await publish("Private", "--new", "--private");
+  assert.equal(uploads[2].operationId, uploads[1].operationId);
+  await publish("Edit");
+  assert.equal(uploads.at(-1).draftId, "p".repeat(26));
+});
+
+test("a dropped edit through the bound slug must settle before a private copy", async t => {
+  const { uploads, publish } = await startCli(t, (upload, res, count) => {
+    if (count === 2) return res.destroy();
+    const copy = upload.visibility === "private";
+    res.end(JSON.stringify({ ok: true, draftId: copy ? "p".repeat(26) : "a".repeat(26), slug: copy ? null : "report",
+      versionNumber: count === 3 ? 2 : 1, visibility: copy ? "private" : "public",
+      replayed: count === 3, publicUrl: "https://plans.example/d/test" }));
+  });
+  await publish("Public", "--slug", "report");
+  await assert.rejects(publish("Edit", "--slug", "Report"));
+  await assert.rejects(publish("Private", "--new", "--private"), e => JSON.parse(e.stdout).code === "unconfirmed_edit");
+  assert.equal(uploads.length, 2);
+  await publish("Edit", "--slug", "Report");
+  assert.equal(uploads[2].operationId, uploads[1].operationId);
+  assert.equal(uploads[2].expectedVersion, 1);
+  await publish("Private", "--new", "--private");
+  assert.equal(uploads.length, 4);
+});
+
+test("one receipt settles overlapping attempts of the same edit even when the other reply is lost", async t => {
+  const received = new EventEmitter();
+  const { uploads, publish, home } = await startCli(t, (upload, res, count) => {
+    const reply = () => res.end(JSON.stringify({ ok: true, draftId: upload.visibility ? "p".repeat(26) : "a".repeat(26),
+      versionNumber: count === 2 ? 2 : 1, visibility: upload.visibility || "public", publicUrl: "https://plans.example/d/test" }));
+    if (count === 2) received.emit("upload", reply);
+    else if (count === 3) res.destroy();
+    else reply();
+  });
+  await publish("Original");
+  const first = publish("Edit");
+  const [reply] = await once(received, "upload");
+  try {
+    await assert.rejects(publish("Edit"), e => JSON.parse(e.stdout).code === "network");
+    assert.equal(uploads[2].operationId, uploads[1].operationId);
+  } finally {
+    reply();
+    await first;
+  }
+  await publish("Private", "--new", "--private");
+  assert.deepEqual(readdirSync(join(home, ".postplan", "pending")), []);
+});
+
+test("a late duplicate receipt cannot restore a private draft after an explicit public switch", async t => {
+  const received = new EventEmitter();
+  const { uploads, publish } = await startCli(t, (upload, res, count) => {
+    const isPrivate = count <= 3;
+    const reply = () => res.end(JSON.stringify({ ok: true, draftId: (isPrivate ? "p" : "a").repeat(26),
+      versionNumber: count === 2 || count === 3 ? 2 : 1, visibility: isPrivate ? "private" : "public",
+      replayed: count === 3, publicUrl: "https://plans.example/d/test" }));
+    if (count === 2) received.emit("upload", reply);
+    else reply();
+  });
+  await publish("Original", "--private");
+  const delayed = publish("Edit");
+  const [reply] = await once(received, "upload");
+  try {
+    await publish("Edit");
+    assert.equal(uploads[1].operationId, uploads[2].operationId);
+    await publish("Public", "--new", "--public");
+  } finally {
+    reply();
+  }
+  const receipt = JSON.parse((await delayed).stdout);
+  await publish("Next");
+  assert.equal(uploads.at(-1).draftId, "a".repeat(26));
+  assert.equal(receipt.draftId, "p".repeat(26));
+  assert.match(receipt.warnings.join(" "), /--draft/);
+});
+
+test("only a definitive rejection settles an interrupted stale edit", async t => {
+  const { uploads, publish } = await startCli(t, (upload, res, count) => {
+    if (count === 2) return res.destroy();
+    if (count === 3) return res.writeHead(403).end(JSON.stringify({ ok: false, error: "Denied by gateway" }));
+    if (count === 4) return res.writeHead(409, { "X-Postplan-Upload": "1" }).end(JSON.stringify({
+      ok: false, code: "version_conflict", draftId: upload.draftId, currentVersion: 2
+    }));
+    res.end(JSON.stringify({ ok: true, draftId: count === 1 ? "a".repeat(26) : "p".repeat(26),
+      versionNumber: 1, visibility: count === 1 ? "public" : "private", publicUrl: "https://plans.example/d/test" }));
+  });
+  await publish("Public");
+  await assert.rejects(publish("Edit"));
+  await assert.rejects(publish("Edit"), e => JSON.parse(e.stdout).status === 403);
+  await assert.rejects(publish("Private", "--new", "--private"), e => JSON.parse(e.stdout).code === "unconfirmed_edit");
+  await assert.rejects(publish("Edit"), e => JSON.parse(e.stdout).code === "version_conflict");
+  assert.equal(uploads[3].operationId, uploads[1].operationId);
+  await publish("Private", "--new", "--private");
+});
+
+test("an unrelated live process with a reused PID does not own an old copy checkpoint", async t => {
+  const { home, publish } = await startCli(t, (upload, res) => {
+    res.end(JSON.stringify({ ok: true, draftId: "p".repeat(26), visibility: "private",
+      versionNumber: 1, replayed: false, publicUrl: "https://plans.example/d/test" }));
+  });
+  await publish("Base", "--private");
+  const [file] = readdirSync(join(home, ".postplan", "drafts"));
+  const stale = join(home, ".postplan", "pending", file + ".saving." + process.pid + ".copy.old.operation");
+  writeFileSync(stale, "");
+  utimesSync(stale, 1, 1);
+  await assert.rejects(publish("Edit"), e => JSON.parse(e.stdout).code === "audience_required");
+  await publish("Copy", "--new", "--private");
+  assert.deepEqual(readdirSync(join(home, ".postplan", "pending")), []);
 });
 
 test("replaying an already saved private binding clears only that operation's checkpoint", async t => {

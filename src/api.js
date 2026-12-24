@@ -79,6 +79,11 @@ export function createApp() {
   // without a key are rejected before their body is read.
   app.post(
     ["/api/uploads", "/api/v2/uploads", "/api/v2/uploads/replay"],
+    (_req, res, next) => {
+      // The CLI must distinguish a refusal here from a gateway error after commit.
+      res.set("X-Postplan-Upload", "1");
+      next();
+    },
     uploadIpRateLimit,
     requireUploadAuth,
     uploadKeyRateLimit,
@@ -490,10 +495,12 @@ async function handleUpload(req, res, next) {
 
     const result = await withTransaction(async (client) => {
       // Serialize identical operations before resolving a slug or creating any objects.
-      const fingerprint = sha256(JSON.stringify([replayOnly ? "/api/v2/uploads" : req.path, draftId, slug, expectedVersion,
+      const uploadPath = modern ? "/api/v2/uploads" : "/api/uploads";
+      const fingerprintFor = path => sha256(JSON.stringify([path, draftId, slug, expectedVersion,
         visibility, validation.contentHash, cleanDescription,
         ...(metadata.repoExplicit === true ? [metadata.repoOrg, metadata.repoName, metadata.repoHost] : []),
         ...(metadata.harness || metadata.model ? [metadata.harness, metadata.model] : [])]));
+      const fingerprint = fingerprintFor(uploadPath);
       const accountId = req.auth.account_id;
       let saved;
       if (operationId) {
@@ -503,7 +510,12 @@ async function handleUpload(req, res, next) {
           [accountId, operationId]
         );
         if (rows.length) {
-          if (rows[0].fingerprint !== fingerprint) throw httpError(409, "Operation ID was used for a different upload.", { code: "operation_conflict" });
+          // Older servers stored the literal upload path. Keep those receipts
+          // valid for the original spelling and for the optional trailing slash.
+          const stored = rows[0].fingerprint;
+          if (stored !== fingerprint && stored !== fingerprintFor(uploadPath + "/") && stored !== fingerprintFor(req.path)) {
+            throw httpError(409, "Operation ID was used for a different upload.", { code: "operation_conflict" });
+          }
           saved = rows[0].receipt;
         }
       }
@@ -545,7 +557,7 @@ async function handleUpload(req, res, next) {
       }
       if (existingDraft?.access_disabled || (existingDraft?.disabled_at && !existingDraft.is_private)) {
         if (saved) throw replayConflict("target_unavailable", "The draft is disabled.");
-        throw httpError(409, "Draft is disabled.");
+        throw httpError(409, "Draft is disabled.", { code: "draft_disabled" });
       }
       let requested = visibility;
       for (const id of sources) {

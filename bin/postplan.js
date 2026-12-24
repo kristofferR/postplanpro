@@ -141,7 +141,8 @@ program
     if (options.operationId && !options.new && !options.draft && !options.slug) {
       throw new CliError("With --operation-id, specify --new, --draft, or --slug so retries name the same destination.");
     }
-    const sameTarget = !options.new && mapping && (targetId ? targetId === mapping.draftId : options.slug?.toLowerCase() === mapping.slug);
+    const slug = options.slug?.trim().toLowerCase();
+    const sameTarget = !options.new && mapping && (targetId ? targetId === mapping.draftId : slug && slug === mapping.slug);
     const baseVersion = options.ifVersion !== undefined ? parseVersion(options.ifVersion)
       : sameTarget ? mapping.latestVersionNumber : undefined;
     if (baseVersion && !targetId && !options.slug) throw new CliError("--if-version needs an existing draft.");
@@ -183,30 +184,36 @@ program
       }
     };
 
-    const binding = { draftId: mapping?.draftId, latestVersionNumber: mapping?.latestVersionNumber };
+    const binding = { draftId: mapping?.draftId, slug: mapping?.slug, latestVersionNumber: mapping?.latestVersionNumber };
     const pending = await pendingUpload(apiUrl, apiKey, source.resolved, payload, options, binding);
     payload.operationId = pending.id;
     const { draftId, expectedVersion, visibility } = payload;
-    const kind = draftId && draftId === binding.draftId ? "edit" : visibility ? "explicit" : "copy";
-    const checkpoint = bindingCheckpoint(apiUrl, source.resolved, pending.id, kind);
+    const original = pending.binding ?? binding;
+    // A slug can move. Protect a bound slug like an edit, but only let
+    // operations pinned to the same immutable draft overlap freely.
+    const boundSlug = !draftId && slug && (slug === original.slug || slug === binding.slug);
+    const kind = draftId && draftId === binding.draftId ? "edit" : boundSlug ? "slug" : visibility ? "explicit" : "copy";
+    const editing = kind === "edit" || kind === "slug";
+    const checkpoint = bindingCheckpoint(apiUrl, source.resolved, pending, kind);
     // Recovery can replace the binding and remove its checkpoint during /api/me.
     // Recheck after scanning checkpoints so we never use the previous destination.
-    const changed = !isDeepStrictEqual(mapping, findDraftMapping(apiUrl, source.resolved));
+    const changed = pending.isOpen?.() === false || !isDeepStrictEqual(mapping, findDraftMapping(apiUrl, source.resolved));
     const block = mapping?.unresolvedOperation;
     // Older bindings stored only the operation ID.
     const blocked = block && pending.id !== (block.id ?? block);
     const replayOnly = !visibility && (checkpoint.blocked || blocked);
-    if (changed || checkpoint.busy || (replayOnly && !pending.recovered && !options.operationId)) {
+    if (changed || checkpoint.busy || checkpoint.unconfirmedEdit || (replayOnly && !pending.recovered && !options.operationId)) {
       checkpoint.cancel();
       if (!pending.recovered) pending.finish();
       if (changed) throw Object.assign(new CliError("The draft for this file changed while preparing the upload. Check the destination before retrying."),
         { code: "binding_changed" });
-      if (checkpoint.busy) throw Object.assign(new CliError("Another upload may change this file's destination. Retry when it finishes."),
+      if (checkpoint.busy) throw Object.assign(new CliError("Another upload may change this file's destination. Wait for it to finish. If it stopped, retry its original command with unchanged input."),
         { code: "upload_in_progress", report: { retryable: true } });
+      if (checkpoint.unconfirmedEdit) throw Object.assign(new CliError("An earlier edit may still reach the previous draft. Retry that edit with unchanged input before switching drafts."),
+        { code: "unconfirmed_edit" });
       throw Object.assign(new CliError("A previous upload could not be recovered safely. Choose --private or --public explicitly."),
         { code: "audience_required" });
     }
-    const original = pending.binding ?? binding;
     // Another upload can rebind the path while a receipt is missing. Keep the
     // original operation ID and respect the privacy of both drafts on retry.
     const sources = visibility ? [] : [...new Set([original.draftId, binding.draftId].filter(id => id && id !== draftId))];
@@ -222,11 +229,14 @@ program
           "Uploading a public draft. Anyone with the link can read every version.");
     }
     const endpoint = replayOnly ? "/api/v2/uploads/replay" : "/api/v2/uploads";
-    const { ok, status, body } = await requestJson(apiUrl + endpoint, {
+    // A lost response can hide a private copy or an edit still committing to
+    // the old draft. Receipt lookups and public creates cannot do either.
+    const keepIfUncertain = !replayOnly && (editing || visibility === "private" ||
+      (!visibility && (sources.length || draftId || options.slug)));
+    const { ok, status, body, uploadResponse } = await requestJson(apiUrl + endpoint, {
       apiKey, body: payload, timeoutMs: 300_000
     }).catch(error => {
-      // A lost response can still have created a private copy.
-      if (replayOnly || (draftId && draftId === binding.draftId) || (!sources.length && visibility !== "private")) checkpoint.cancel();
+      if (!keepIfUncertain) checkpoint.cancel();
       throw error;
     });
 
@@ -238,8 +248,15 @@ program
         ? "\nThe saved draft for this path belongs to another account or was deleted. Re-run with --new to publish a new draft."
         : missingEndpoint ? "\nRetry this command when the server supports v2 uploads." : "";
       // A refusal during recovery cannot tell us that the first attempt failed.
-      if (!pending.recovered && !missingEndpoint && !unavailable && !body.committed && body.code !== "source_unavailable" &&
-          status >= 400 && status < 500 && status !== 408 && status !== 429) pending.finish();
+      const refused = uploadResponse && body.ok === false && status >= 400 && status < 500 && status !== 408;
+      // Once a locked target is disabled, gone or past the requested version,
+      // even an earlier attempt that hasn't reached the lock cannot append.
+      const stale = body.code === "version_conflict" && isDraftId(body.draftId) && expectedVersion &&
+        Number.isSafeInteger(body.currentVersion) && body.currentVersion > expectedVersion;
+      const settledEdit = refused && editing &&
+        (missingDraft || body.code === "draft_disabled" || (stale && body.draftId === (draftId || original.draftId)));
+      if (refused && !pending.recovered && !missingEndpoint && !unavailable && !body.committed &&
+          body.code !== "source_unavailable" && status !== 429 && !settledEdit) pending.finish();
       const error = apiError(status, body, `Upload rejected (HTTP ${status}): ${serverErrorMessage(body)}${hint}`);
       const saved = body.committed;
       const privateCopy = status === 409 && body.currentVisibility === "private" && saved?.operationId === pending.id &&
@@ -252,15 +269,15 @@ program
           ? { draftId: saved.draftId, latestVersionNumber: saved.versionNumber, visibility: "private" }
           : { unresolvedOperation: { id: pending.id, token: randomUUID() } };
         try {
-          checkpoint.confirm();
-          await saveDraftMapping(apiUrl, source.resolved, entry, {});
-          checkpoint.finish();
+          await saveDraftMapping(apiUrl, source.resolved, entry, { original: {}, checkpoint });
         } catch (cause) {
           error.message += `\nCould not protect the local draft mapping: ${cause.message}. Specify the draft and audience for future edits.`;
         }
-      } else checkpoint.cancel();
-      if (body.code === "version_conflict" && isDraftId(body.draftId) && expectedVersion &&
-          Number.isSafeInteger(body.currentVersion) && body.currentVersion > expectedVersion) {
+      } else if (settledEdit) {
+        checkpoint.finish();
+        checkpoint.retire();
+      } else if (refused || !keepIfUncertain) checkpoint.cancel();
+      if (stale) {
         error.report.diffCommand = `${cliCommand} diff ${body.draftId} ${expectedVersion} ${body.currentVersion} --json` +
           (apiUrl === DEFAULT_API_URL ? "" : ` --api-url ${shellQuote(apiUrl)}`);
       }
@@ -304,7 +321,6 @@ program
     };
 
     try {
-      checkpoint.confirm();
       // Check the original destination, but only honor an explicit public
       // choice for a block this invocation actually saw before uploading.
       const baseline = options.operationId && body.replayed !== false ? {} : original;
@@ -315,11 +331,13 @@ program
         rawUrl: receipt.rawUrl,
         latestVersionNumber: receipt.versionNumber,
         visibility: receipt.visibility
-      }, { ...baseline, unresolvedOperation: options.public ? block : undefined });
+      }, {
+        original: { ...baseline, unresolvedOperation: options.public ? block : undefined },
+        checkpoint, acknowledged: true, replace: visibility && body.replayed === false
+      });
       if (result === "preserved") {
         receipt.warnings.push("The saved draft or audience restriction for this file differs from this receipt. Specify --draft and --private or --public for future edits.");
       }
-      checkpoint.finish(result !== "preserved" && visibility && body.replayed === false);
     } catch (error) {
       if (!options.json) printReceipt(receipt);
       throw Object.assign(new CliError(`Published, but could not save the local draft mapping: ${error.message}. Retry the same command with unchanged input.`),
@@ -327,11 +345,6 @@ program
     }
     if (options.json) printJson(receipt);
     else printReceipt(receipt);
-    try {
-      pending.finish();
-    } catch (error) {
-      console.error(`Warning: could not remove pending upload record: ${error.message}`);
-    }
   });
 
 program
@@ -774,6 +787,7 @@ async function pendingUpload(apiUrl, apiKey, file, payload, options, binding) {
     const completed = path.join(directory, sha256(saved.id) + ".done");
     if (fs.existsSync(completed)) return null;
     return { id: saved.id, metadata: saved.metadata, recovered: true,
+      isOpen() { return !fs.existsSync(completed); },
       finish() { fs.writeFileSync(completed, "", { mode: 0o600 }); }
     };
   }
@@ -782,6 +796,7 @@ async function pendingUpload(apiUrl, apiKey, file, payload, options, binding) {
     const previous = pending?.binding ?? (pending?.copyFrom ? { draftId: pending.copyFrom } : undefined);
     return {
       id, recovered: Boolean(pending), binding: previous,
+      isOpen() { return fs.existsSync(path.join(record, id)); },
       finish() { releaseRecord(record, id); }
     };
   }
@@ -930,33 +945,44 @@ function findDraftMapping(apiUrl, file) {
 
 // Reserve space outside the binding directory before posting. If the process
 // dies or saving fails, a different upload must not trust an old public binding.
-function bindingCheckpoint(apiUrl, file, operationId, kind) {
+function bindingCheckpoint(apiUrl, file, pending, kind) {
   fs.mkdirSync(PENDING_DIR, { recursive: true, mode: 0o700 });
   const prefix = path.basename(draftBindingPath(apiUrl, file)) + ".saving.";
-  const suffix = "." + sha256(operationId);
-  const token = randomUUID() + suffix;
+  const suffix = "." + sha256(pending.id);
+  const token = randomUUID() + (pending.isOpen ? ".auto" : "") + suffix;
   const name = prefix + process.pid + "." + kind + "." + token;
   let marker = path.join(PENDING_DIR, name);
   // Publish before scanning so two starts cannot both miss each other.
   // Same-draft edits can overlap, as can two explicit audience choices.
-  fs.writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
+  fs.writeFileSync(marker, linuxProcessId(process.pid), { flag: "wx", mode: 0o600 });
   let busy = false;
+  let unconfirmedEdit = false;
   const previous = fs.readdirSync(PENDING_DIR).filter(other => {
     if (other === name || !other.startsWith(prefix)) return false;
     const [owner, otherKind] = other.slice(prefix.length).split(".");
-    if (owner === "confirmed" || !processAlive(Number(owner))) return true;
-    if (otherKind !== kind || (kind === "copy" && !other.endsWith(suffix))) busy = true;
+    if (owner === "confirmed") return true;
+    if (!processAlive(Number(owner), path.join(PENDING_DIR, other))) {
+      // An explicit audience choice can replace an abandoned copy, but
+      // cannot stop a previous edit reaching its original draft.
+      if (other.endsWith(suffix) || (otherKind !== "edit" && otherKind !== "slug")) return true;
+      if (kind !== "edit" || otherKind !== "edit") unconfirmedEdit = true;
+      return false;
+    }
+    if (otherKind !== kind || ((kind === "copy" || kind === "slug") && !other.endsWith(suffix))) busy = true;
     return false;
   });
   return {
     busy,
+    unconfirmedEdit,
     blocked: previous.some(name => !name.endsWith(suffix)),
     confirm() {
-      // Once the server has answered, even a live process waiting for the
-      // binding lock must protect the path. The marker also survives PID reuse.
+      // Confirmation and retirement share the binding lock. A sibling that
+      // already saved this receipt removed both the record and our marker.
+      if (pending.isOpen?.() === false && !fs.existsSync(marker)) return false;
       const confirmed = path.join(PENDING_DIR, prefix + "confirmed." + token);
       fs.renameSync(marker, confirmed);
       marker = confirmed;
+      return true;
     },
     cancel() { fs.rmSync(marker, { force: true }); },
     finish(replace = false) {
@@ -966,32 +992,74 @@ function bindingCheckpoint(apiUrl, file, operationId, kind) {
         if (replace || name.endsWith(suffix)) fs.rmSync(path.join(PENDING_DIR, name), { force: true });
       }
       this.cancel();
+    },
+    retire() {
+      try {
+        pending.finish();
+        if (!pending.isOpen) return;
+        // Retire this generation before sweeping. A sibling that registers
+        // later sees the closed record before it can post. Other IDs survive.
+        for (const name of fs.readdirSync(PENDING_DIR)) {
+          if (name.startsWith(prefix) && name.endsWith(".auto" + suffix)) fs.rmSync(path.join(PENDING_DIR, name), { force: true });
+        }
+      } catch (error) {
+        console.error(`Warning: could not remove pending upload record: ${error.message}`);
+      }
     }
   };
 }
 
-function processAlive(pid) {
+// Linux exposes a boot-relative start tick (field 22). The command name
+// between parentheses can itself contain spaces and closing parentheses.
+function linuxProcessId(pid) {
+  if (process.platform !== "linux") return "";
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if (error.code === "ESRCH") return false;
-    throw error;
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const start = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+    return sha256(fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8") + start);
+  } catch {
+    return "";
   }
 }
 
-async function saveDraftMapping(apiUrl, file, entry, original) {
-  // Serialize only the local read/check/write. Receipts may arrive together
-  // even when the server committed their versions in order.
+function processAlive(pid, marker) {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if (error.code === "ESRCH") return false;
+    if (error.code !== "EPERM") throw error;
+  }
+  try {
+    const stamp = fs.readFileSync(marker, "utf8");
+    const current = stamp.length === 64 && linuxProcessId(pid);
+    if (current) return current === stamp;
+    // Older markers and other platforms have only the creation timestamp.
+    const written = fs.statSync(marker).mtimeMs;
+    const options = { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 };
+    const started = process.platform === "win32"
+      ? Number(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+          `([DateTimeOffset](Get-Process -Id ${pid}).StartTime).ToUnixTimeMilliseconds()`], options))
+      : Date.parse(execFileSync("ps", ["-p", String(pid), "-o", "lstart="],
+          { ...options, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }).trim() + " UTC");
+    return !(started > written);
+  } catch (error) {
+    // An unreadable start time is not evidence that an upload stopped.
+    return !(error.code === "ENOENT" && error.path === marker);
+  }
+}
+
+async function saveDraftMapping(apiUrl, file, entry, { original, checkpoint, acknowledged, replace } = {}) {
+  // Apply a receipt and retire its pending operation under the same lock.
   fs.mkdirSync(DRAFT_BINDINGS_DIR, { recursive: true, mode: 0o700 });
   const binding = draftBindingPath(apiUrl, file);
   const lock = binding + ".lock";
   const token = process.pid + "-" + randomUUID();
+  const stamp = linuxProcessId(process.pid);
   const deadline = Date.now() + 2000;
   for (;;) {
-    const owner = claimRecord(lock, token, "");
+    const owner = claimRecord(lock, token, stamp);
     if (owner === token) break;
-    if (!processAlive(Number(owner.split("-")[0]))) {
+    if (!processAlive(Number(owner.split("-")[0]), path.join(lock, owner))) {
       // Reclaim only a dead process's marker, never a replacement lock.
       releaseRecord(lock, owner);
       continue;
@@ -1000,8 +1068,21 @@ async function saveDraftMapping(apiUrl, file, entry, original) {
     await delay(10);
   }
   try {
+    const current = original && findDraftMapping(apiUrl, file);
+    if (checkpoint && !checkpoint.confirm()) {
+      return current?.draftId === entry.draftId && current?.visibility === entry.visibility &&
+        !current?.unresolvedOperation ? "current" : "preserved";
+    }
+    const result = applyMapping(current);
+    checkpoint?.finish(result !== "preserved" && replace);
+    if (acknowledged) checkpoint.retire();
+    return result;
+  } finally {
+    releaseRecord(lock, token);
+  }
+
+  function applyMapping(current) {
     if (original) {
-      const current = findDraftMapping(apiUrl, file);
       if (entry.unresolvedOperation) {
         if (current?.visibility !== "private") writeJson(binding, { ...current, ...entry, apiUrl, file });
         return;
@@ -1030,8 +1111,6 @@ async function saveDraftMapping(apiUrl, file, entry, original) {
     }
     writeJson(binding, { ...entry, apiUrl, file, updatedAt: new Date().toISOString() });
     return "saved";
-  } finally {
-    releaseRecord(lock, token);
   }
 }
 
@@ -1116,7 +1195,8 @@ async function requestJson(url, { apiKey, body, timeoutMs = 30_000 } = {}) {
     throw new NetworkError(`Lost the connection to ${new URL(url).origin}: ${error.cause?.message || error.message}`);
   }
   try {
-    return { ok: response.ok, status: response.status, body: JSON.parse(text) };
+    return { ok: response.ok, status: response.status, body: JSON.parse(text) ?? {},
+      uploadResponse: response.headers.get("x-postplan-upload") === "1" };
   } catch {
     return {
       ok: false,
