@@ -145,8 +145,69 @@ export async function initDb() {
     ALTER TABLE draft_versions ADD COLUMN IF NOT EXISTS ci_actor TEXT;
     ALTER TABLE draft_versions ADD COLUMN IF NOT EXISTS page_count INTEGER NOT NULL DEFAULT 1;
     ALTER TABLE drafts ADD COLUMN IF NOT EXISTS slug TEXT;
+    ALTER TABLE drafts ADD COLUMN IF NOT EXISTS favorited_at TIMESTAMPTZ;
     ALTER TABLE accounts ADD COLUMN IF NOT EXISTS flags TEXT[] NOT NULL DEFAULT '{}';
     CREATE UNIQUE INDEX IF NOT EXISTS drafts_slug_idx ON drafts(slug);
+    -- Private drafts also set disabled_at so old releases fail closed on rollback.
+    ALTER TABLE drafts ADD COLUMN IF NOT EXISTS is_private BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE drafts ADD COLUMN IF NOT EXISTS access_disabled BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE drafts ADD COLUMN IF NOT EXISTS project TEXT;
+    ALTER TABLE drafts ADD COLUMN IF NOT EXISTS source_thread TEXT;
+    ALTER TABLE draft_versions ADD COLUMN IF NOT EXISTS title TEXT;
+    ALTER TABLE draft_versions ADD COLUMN IF NOT EXISTS harness TEXT;
+    ALTER TABLE draft_versions ADD COLUMN IF NOT EXISTS model TEXT;
+
+    CREATE TABLE IF NOT EXISTS upload_operations (
+      account_id TEXT NOT NULL REFERENCES accounts(id),
+      operation_id TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      receipt JSONB NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (account_id, operation_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS draft_shares (
+      id TEXT PRIMARY KEY,
+      version_id TEXT NOT NULL REFERENCES draft_versions(id),
+      token_hash TEXT UNIQUE NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      expires_at TIMESTAMPTZ,
+      revoked_at TIMESTAMPTZ
+    );
+    CREATE INDEX IF NOT EXISTS draft_shares_version_idx ON draft_shares(version_id);
+
+    CREATE TABLE IF NOT EXISTS draft_search (
+      draft_id TEXT NOT NULL REFERENCES drafts(id),
+      version_id TEXT NOT NULL REFERENCES draft_versions(id),
+      path TEXT NOT NULL,
+      section_number INTEGER NOT NULL,
+      anchor TEXT,
+      heading TEXT,
+      body TEXT NOT NULL,
+      terms TSVECTOR GENERATED ALWAYS AS
+        (to_tsvector('simple', coalesce(heading, '') || ' ' || body)) STORED,
+      PRIMARY KEY (draft_id, section_number)
+    );
+    CREATE INDEX IF NOT EXISTS draft_search_terms_idx ON draft_search USING gin(terms);
+
+    CREATE TABLE IF NOT EXISTS comparisons (
+      id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL REFERENCES accounts(id),
+      title TEXT NOT NULL,
+      is_public BOOLEAN NOT NULL DEFAULT false,
+      picked INTEGER,
+      picked_version_id TEXT REFERENCES draft_versions(id),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS comparisons_account_idx ON comparisons(account_id);
+    CREATE TABLE IF NOT EXISTS comparison_entries (
+      comparison_id TEXT NOT NULL REFERENCES comparisons(id),
+      position INTEGER NOT NULL CHECK (position BETWEEN 0 AND 25),
+      draft_id TEXT NOT NULL REFERENCES drafts(id),
+      version_id TEXT NOT NULL REFERENCES draft_versions(id),
+      PRIMARY KEY (comparison_id, position),
+      UNIQUE (comparison_id, draft_id)
+    );
   `);
 
   await ensurePublicUploadApiKey();

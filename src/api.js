@@ -11,16 +11,22 @@ import {
   withTransaction
 } from "./db.js";
 import { newDraftId, newInternalId } from "./ids.js";
-import { renderHome, renderNotFound } from "./render.js";
+import { validRepo } from "./repo.js";
+import { renderActionError, renderChanges, renderSignIn } from "./render-web.js";
+import { pageChanges } from "./changes.js";
+import { renderNotFound } from "./render.js";
 import { createRateLimiter } from "./rate-limit.js";
 import { getHtmlObject, putHtmlObject } from "./storage.js";
 import { formatBytes, validateUpload } from "./html-policy.js";
 import { FULL_ACCESS_LIMITS, FULL_ACCESS_SANDBOX, renderViewer } from "./viewer.js";
 import { clientIp } from "./client-ip.js";
-import { listAccountDrafts } from "./drafts.js";
+import { changeRepos, listAccountDrafts, setDraftFavorite } from "./drafts.js";
+import { createShare, draftUrl, httpError, listShares, resolveShare, restrictDraft, revokeShare } from "./access.js";
+import { changeComparison, createComparison, readComparison } from "./comparisons.js";
+import { previewViewer, readSession } from "./web-auth.js";
+import { indexDraft, searchSections } from "./search.js";
 import { registerWebRoutes } from "./web.js";
 import {
-  getDraftPublicUrl,
   getDraftRawUrl,
   getDraftRefFromHost,
   getHomeUrl,
@@ -50,27 +56,37 @@ export function createApp() {
     keyPrefix: "upload-ip",
     key: (req) => clientIp(req) || "anonymous"
   });
+  const diffRateLimit = createRateLimiter({
+    windowMs: Number(process.env.DIFF_RATE_LIMIT_WINDOW_MS || 60_000),
+    max: Number(process.env.DIFF_RATE_LIMIT_MAX || 30),
+    keyPrefix: "diff", key: req => clientIp(req) || "anonymous",
+    onLimit(req, res) {
+      const error = "Too many version comparisons. Try again in a minute.";
+      if (req.accepts(["html", "json"]) === "json") return res.json({ ok: false, error });
+      res.type("html").send(renderActionError(error));
+    }
+  });
   const uploadKeyRateLimit = createRateLimiter({
     windowMs: Number(process.env.UPLOAD_RATE_LIMIT_WINDOW_MS || 60_000),
     max: Number(process.env.UPLOAD_RATE_LIMIT_MAX || 30),
     keyPrefix: "upload-key",
-    key: (req) => req.auth?.id || clientIp(req) || "anonymous"
+    key: (req) => req.auth.id
   });
 
   app.use(noStoreHeaders);
 
   // Registered before the shared /api JSON parser: upload bodies are parsed
-  // after auth, with a limit sized to the caller's HTML budget, so anonymous
-  // requests cannot send the largest bodies.
+  // after auth, with a limit sized to the caller's HTML budget, so requests
+  // without a key are rejected before their body is read.
   app.post(
-    "/api/uploads",
+    ["/api/uploads", "/api/v2/uploads"],
     uploadIpRateLimit,
-    optionalUploadAuth,
+    requireUploadAuth,
     uploadKeyRateLimit,
     uploadJson,
     handleUpload
   );
-  app.post("/api/check", uploadIpRateLimit, optionalUploadAuth, uploadJson, handleCheck);
+  app.post("/api/check", uploadIpRateLimit, requireUploadAuth, uploadJson, handleCheck);
 
   // Scoped to /api so that draft GETs carrying a stray JSON body (some HTTP
   // clients always send Content-Type: application/json) can never fail with a
@@ -122,12 +138,17 @@ export function createApp() {
   app.get("/api/drafts", requireAuth, async (req, res, next) => {
     try {
       const drafts = await listAccountDrafts(req.auth.account_id, {
-        requestBaseUrl: getRequestBaseUrl(req)
+        requestBaseUrl: getRequestBaseUrl(req), query: req.query.q
       });
       res.json({ ok: true, drafts });
     } catch (error) {
       next(error);
     }
+  });
+
+  app.post("/api/drafts/repos", requireAuth, async (req, res) => {
+    const updated = await changeRepos(req.auth.account_id, req.body?.edits);
+    res.json({ ok: true, updated });
   });
 
   app.post("/api/api-keys", requireAuth, async (req, res, next) => {
@@ -206,32 +227,145 @@ export function createApp() {
     }
   });
 
-  app.post("/api/drafts/:draftId/disable", requireAuth, async (req, res, next) => {
-    try {
-      const reason = cleanText(req.body?.reason) || "Disabled by owner.";
-      const result = await pool.query(
-        `
-          UPDATE drafts
-          SET disabled_at = now(), disabled_reason = $3, updated_at = now()
-          WHERE id = $1
-            AND account_id = $2
-            AND deleted_at IS NULL
-          RETURNING id
-        `,
-        [req.params.draftId, req.auth.account_id, reason]
-      );
-
-      if (!result.rowCount) {
-        return res.status(404).json({ ok: false, error: "Draft not found." });
-      }
-
+  for (const action of ["disable", "private"]) {
+    app.post(`/api/drafts/:draftId/${action}`, requireAuth, async (req, res) => {
+      await restrictDraft(req.auth.account_id, req.params.draftId.trim().toLowerCase(), action, cleanText(req.body?.reason));
       res.json({ ok: true });
+    });
+  }
+
+  app.post("/api/drafts/:ref/shares", requireAuth, async (req, res) => {
+    const share = await createShare(req.auth.account_id, req.params.ref.trim().toLowerCase(), req.body?.version, req.body?.days, getHomeUrlForRequest(req));
+    res.json({ ok: true, ...share });
+  });
+  app.get("/api/drafts/:ref/shares", requireAuth, async (req, res) => {
+    res.json({ ok: true, shares: await listShares(req.auth.account_id, req.params.ref.trim().toLowerCase()) });
+  });
+  app.post("/api/shares/:id/revoke", requireAuth, async (req, res) => {
+    await revokeShare(req.auth.account_id, req.params.id);
+    res.json({ ok: true });
+  });
+
+  app.post("/api/comparisons", requireAuth, async (req, res) => {
+    const id = await createComparison(req.auth.account_id, req.body || {});
+    await comparisonReceipt(req, res, id, req.auth.account_id);
+  });
+  app.get("/api/comparisons/:id", async (req, res) => {
+    await comparisonReceipt(req, res, req.params.id, (await optionalAuth(req))?.account_id);
+  });
+  app.post("/api/comparisons/:id/:action", requireAuth, async (req, res) => {
+    await changeComparison(req.auth.account_id, req.params.id, req.params.action, req.body);
+    await comparisonReceipt(req, res, req.params.id, req.auth.account_id);
+  });
+
+  // Favorites sort to the top of the dashboard and `postplan list`. `:ref` is
+  // a draft ID or custom URL slug; only the owner can favorite a draft.
+  app.post("/api/drafts/:ref/favorite", requireAuth, async (req, res, next) => {
+    try {
+      const favorite = req.body?.favorite;
+      if (typeof favorite !== "boolean") {
+        return res.status(400).json({ ok: false, error: "favorite must be true or false." });
+      }
+      const draftId = await setDraftFavorite(req.auth.account_id, req.params.ref.toLowerCase(), favorite);
+      if (!draftId) {
+        return res.status(404).json({ ok: false, error: "Draft not found on your account." });
+      }
+      res.json({ ok: true, draftId, favorite });
     } catch (error) {
       next(error);
     }
   });
 
+  // Download one complete version. A share URL never grants API access.
+  app.get("/api/drafts/:ref/source", async (req, res, next) => {
+    try {
+      const auth = await optionalAuth(req);
+      const number = req.query.version;
+      if (number !== undefined && (typeof number !== "string" || !/^[1-9]\d{0,8}$/.test(number))) {
+        throw httpError(400, "Invalid version.");
+      }
+      const { draft, version } = await findDraftVersion(req.params.ref.toLowerCase(), Number(number), ownerId(req, auth));
+      if (!draft || !version) {
+        return res.status(404).json({ ok: false, error: "Draft not found." });
+      }
+      const files = await versionFiles(version);
+      const pages = await Promise.all(files.map(async page => ({
+        path: page.path, html: await getHtmlObject(page.object_key)
+      })));
+      res.json({
+        ok: true,
+        draftId: draft.id,
+        slug: draft.slug ?? null,
+        title: version.title || draft.title,
+        visibility: draft.is_private ? "private" : "public",
+        versionNumber: Number(version.version_number),
+        owned: draft.account_id === auth?.account_id,
+        ...(draft.account_id === auth?.account_id && { harness: version.harness, model: version.model }),
+        pages
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get("/changes/:ref/:from/:to", (req, res, next) => {
+    if (getDraftRefFromRequest(req)) return next("route");
+    diffRateLimit(req, res, next);
+  }, async (req, res) => {
+    const { ref, from, to } = req.params;
+    res.vary("Cookie").vary("Authorization").vary("Accept");
+    const json = req.accepts(["html", "json"]) === "json";
+    const viewer = ownerId(req, await optionalAuth(req));
+    function missing() {
+      if (json) return res.status(404).json({ ok: false, error: "Draft or version not found." });
+      if (!viewer && config.sessionSecret && config.publicBaseUrl) {
+        return res.status(404).type("html").send(renderSignIn({ next: req.path }));
+      }
+      return sendNotFound(res);
+    }
+    if (![from, to].every(n => /^[1-9]\d{0,8}$/.test(n))) return missing();
+    const { draft, version: before } = await findDraftVersion(ref.toLowerCase(), Number(from), viewer);
+    if (!before) return missing();
+    // Resolve the second version by ID, even if the slug changes hands.
+    const { version: after } = await findDraftVersion(draft.id, Number(to), viewer);
+    if (!after) return missing();
+    const changes = before.content_hash === after.content_hash ? [] :
+      await pageChanges(await versionFiles(before), await versionFiles(after), viewer === draft.account_id);
+    const result = {
+      draftId: draft.id, from: Number(from), to: Number(to), changes,
+      base: draftUrl(draft, getRequestBaseUrl(req), true)
+    };
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'");
+    if (json) return res.json({ ok: true, ...result });
+    res.type("html").send(renderChanges(result));
+  });
+
   registerWebRoutes(app);
+
+  app.get("/preview/:board/:version{/*path}", async (req, res, next) => {
+    if (getDraftRefFromRequest(req)) return next();
+    const viewer = previewViewer(req);
+    if (!viewer) return sendNotFound(res);
+    const { rows } = await pool.query(
+      `SELECT v.*, d.account_id FROM comparisons c JOIN comparison_entries e ON e.comparison_id = c.id
+       JOIN draft_versions v ON v.id = e.version_id JOIN drafts d ON d.id = v.draft_id
+       WHERE c.id = $1 AND c.account_id = $2 AND NOT c.is_public AND v.id = $3 AND d.account_id = $2
+         AND d.is_private AND NOT d.access_disabled AND d.deleted_at IS NULL`,
+      [req.params.board, viewer, req.params.version]
+    );
+    if (!rows.length) return sendNotFound(res);
+    return servePrivateVersion(req, res, rows[0]);
+  });
+
+  // A share resolves directly to a version, never to the draft URL parser.
+  app.get("/s/:token{/*path}", async (req, res, next) => {
+    if (getDraftRefFromRequest(req)) return next();
+    const version = await resolveShare(req.params.token);
+    if (!version) return sendNotFound(res);
+    return servePrivateVersion(req, res, version);
+  });
 
   // Every draft URL serves raw uploaded HTML. A draft subdomain maps its whole
   // path; the apex uses /d/<draft>/... Both accept a draft ID or custom URL.
@@ -259,15 +393,66 @@ export function createApp() {
     if (status >= 500) {
       console.error(error);
     }
-    res.status(status).json({ ok: false, error: message });
+    res.status(status).json({ ok: false, error: message, ...error.details });
   });
 
   return app;
 }
 
+async function versionFiles(version) {
+  const extra = version.page_count > 1 ? (await pool.query(
+    "SELECT path, object_key, content_hash, file_size FROM draft_pages WHERE draft_version_id = $1 ORDER BY path",
+    [version.id]
+  )).rows : [];
+  // For multi-page versions, file_size and content_hash cover the whole folder.
+  const index = {
+    path: "index.html", object_key: version.object_key,
+    file_size: version.file_size - extra.reduce((sum, page) => sum + page.file_size, 0),
+    content_hash: extra.length ? null : version.content_hash
+  };
+  return [index, ...extra];
+}
+
+async function comparisonReceipt(req, res, id, accountId) {
+  const base = getHomeUrlForRequest(req);
+  const comparison = await readComparison(id, accountId, base);
+  res.json({ ok: true, url: `${base}/c/${id}`, ...comparison });
+}
+
 async function handleUpload(req, res, next) {
   try {
-    const { filename, metadata = {}, draftId, description } = req.body || {};
+    const { filename, metadata = {}, draftId, description, operationId, expectedVersion, visibility } = req.body || {};
+    const modern = req.path.toLowerCase().replace(/\/$/, "") === "/api/v2/uploads";
+    if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) throw httpError(400, "Invalid metadata.");
+    if (operationId !== undefined && (typeof operationId !== "string" || !/^[a-zA-Z0-9_-]{16,128}$/.test(operationId))) {
+      throw httpError(400, "Invalid operation ID.");
+    }
+    if (expectedVersion !== undefined && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)) {
+      throw httpError(400, "Invalid base version.");
+    }
+    if (visibility !== undefined && (!modern || !["private", "public"].includes(visibility))) {
+      throw httpError(400, "Specify private or public on the v2 upload endpoint.");
+    }
+    const project = cleanText(metadata.project);
+    if (!validRepo(metadata.repoOrg, metadata.repoName, metadata.repoHost ?? null)) {
+      if (metadata.repoExplicit === true) throw httpError(400, "Invalid repository tag.");
+      // Older clients may send partial tags or names derived from local paths.
+      delete metadata.repoOrg;
+      delete metadata.repoName;
+      delete metadata.repoHost;
+    }
+    for (const field of ["harness", "model"]) {
+      const value = metadata[field];
+      if (value == null) continue;
+      if (typeof value !== "string" || !value.trim() || value.length > 100 || /[\p{Cc}\p{Cs}]/u.test(value)) {
+        throw httpError(400, `Use 1 to 100 printable characters for ${field}.`);
+      }
+      metadata[field] = value.trim();
+    }
+    const sourceThread = cleanText(metadata.sourceThread, 1024);
+    if (sourceThread && !/^t3-thread:\/\/v2\/[a-zA-Z0-9-]+\/[a-zA-Z0-9._:%-]+$/.test(sourceThread)) {
+      throw httpError(400, "Expected a t3-thread://v2/ link.");
+    }
     const capabilities = uploadCapabilities(req);
     const validation = validateUpload(requestPages(req.body), capabilities);
 
@@ -287,6 +472,7 @@ async function handleUpload(req, res, next) {
     }
 
     const { pages } = validation;
+    const sections = searchSections(pages);
     const index = pages.find((page) => page.path === "index.html");
     const extraPages = pages.filter((page) => page !== index);
     const sourceIp = clientIp(req);
@@ -296,6 +482,28 @@ async function handleUpload(req, res, next) {
     const cleanDescription = cleanText(description, 1000);
 
     const result = await withTransaction(async (client) => {
+      // Serialize identical operations before resolving a slug or creating any objects.
+      const fingerprint = sha256(JSON.stringify([req.path, draftId, slug, expectedVersion,
+        visibility, validation.contentHash, cleanDescription,
+        ...(metadata.repoExplicit === true ? [metadata.repoOrg, metadata.repoName, metadata.repoHost] : []),
+        ...(metadata.harness || metadata.model ? [metadata.harness, metadata.model] : [])]));
+      const accountId = req.auth.account_id;
+      if (operationId) {
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [JSON.stringify([accountId, operationId])]);
+        const { rows } = await client.query(
+          "SELECT fingerprint, receipt FROM upload_operations WHERE account_id = $1 AND operation_id = $2",
+          [accountId, operationId]
+        );
+        if (rows.length) {
+          if (rows[0].fingerprint !== fingerprint) throw httpError(409, "Operation ID was used for a different upload.", { code: "operation_conflict" });
+          const saved = rows[0].receipt;
+          const draft = await findOwnedDraft(client, saved.draftId, accountId);
+          if (!draft || draft.access_disabled || (draft.disabled_at && !draft.is_private)) {
+            throw httpError(409, "The original upload was deleted or disabled. No new draft was created.");
+          }
+          return { ...saved, slug: draft.slug, visibility: draft.is_private ? "private" : "public" };
+        }
+      }
       // A slug is the draft's portable identity: the same slug updates the
       // same draft from any machine. A draftId sent with it must name that
       // same draft; with a free slug, draftId names the draft to rename.
@@ -316,10 +524,15 @@ async function handleUpload(req, res, next) {
         throw httpError(404, "Draft not found.");
       }
 
+      if (existingDraft?.access_disabled || (existingDraft?.disabled_at && !existingDraft.is_private)) throw httpError(409, "Draft is disabled.");
+      const isPrivate = existingDraft ? Boolean(existingDraft.is_private) : visibility === "private";
+      if (visibility && isPrivate !== (visibility === "private")) {
+        throw httpError(409, "Visibility mismatch. Use the privacy controls or publish a separate draft with --new.");
+      }
       const currentVersion = existingDraft?.current_version_id
         ? (
             await client.query(
-              "SELECT id, version_number, content_hash FROM draft_versions WHERE id = $1",
+              "SELECT id, version_number, content_hash, harness, model FROM draft_versions WHERE id = $1",
               [existingDraft.current_version_id]
             )
           ).rows[0]
@@ -327,7 +540,18 @@ async function handleUpload(req, res, next) {
       // Re-sending identical content (a blind retry) keeps the current version.
       const unchanged = currentVersion?.content_hash === validation.contentHash;
 
-      const draft = existingDraft || { id: newDraftId() };
+      const versionNumberNow = Number(currentVersion?.version_number);
+      // The pinned 0.0.5 publisher updates a public draft by ID without a base version.
+      const legacyUpdate = !modern && capabilities.fullAccess && !isPrivate &&
+        draftId && !slug && metadata.cliVersion === "0.0.5" && expectedVersion === undefined;
+      if ((!existingDraft && expectedVersion !== undefined) ||
+          (currentVersion && !unchanged && !legacyUpdate && expectedVersion !== versionNumberNow)) {
+        const changesUrl = expectedVersion && expectedVersion < versionNumberNow
+          ? `${getHomeUrlForRequest(req)}/changes/${existingDraft.id}/${expectedVersion}/${versionNumberNow}` : undefined;
+        throw httpError(409, `Version conflict. Download the current draft${currentVersion ? " (v" + versionNumberNow + ")" : ""} and reconcile your edits with the latest CLI. Use --new only for an independent copy.${changesUrl ? " Review changes at " + changesUrl : ""}`,
+          { code: "version_conflict", changesUrl, currentVersion: versionNumberNow || null, draftId: existingDraft?.id, expectedVersion: expectedVersion ?? null });
+      }
+      const draft = existingDraft || { id: newDraftId(), is_private: isPrivate };
       const title = validation.title || existingDraft?.title || filename || "Untitled Draft";
       let versionId = currentVersion?.id;
       let versionNumber = Number(currentVersion?.version_number);
@@ -363,8 +587,11 @@ async function handleUpload(req, res, next) {
         });
       }
 
-      // Draft metadata applies even when the content is unchanged; only new
-      // content moves updated_at.
+      if (!unchanged) await indexDraft(client, draft.id, versionId, sections);
+
+      // A later upload can come from an unrelated checkout. Keep a corrected
+      // tag unless the caller explicitly chose a different repository.
+      const keepRepo = existingDraft && metadata.repoExplicit !== true;
       await client.query(
         `
           UPDATE drafts
@@ -373,8 +600,10 @@ async function handleUpload(req, res, next) {
               description = COALESCE($3, description),
               repo_org = COALESCE($4, repo_org),
               repo_name = COALESCE($5, repo_name),
-              repo_host = COALESCE($6, repo_host),
+              repo_host = CASE WHEN $4::text IS NULL THEN repo_host ELSE $6 END,
               slug = COALESCE($7, slug),
+              project = COALESCE($10, project),
+              source_thread = COALESCE(source_thread, $11),
               updated_at = CASE WHEN $9::boolean THEN updated_at ELSE now() END
           WHERE id = $8
         `,
@@ -382,24 +611,34 @@ async function handleUpload(req, res, next) {
           versionId,
           title,
           cleanDescription,
-          cleanText(metadata.repoOrg),
-          cleanText(metadata.repoName),
-          cleanText(metadata.repoHost),
+          keepRepo ? null : cleanText(metadata.repoOrg),
+          keepRepo ? null : cleanText(metadata.repoName),
+          keepRepo ? null : cleanText(metadata.repoHost),
           slug,
           draft.id,
-          unchanged
+          unchanged, project, sourceThread
         ]
       );
 
-      return {
+      const receipt = {
         created: !existingDraft,
+        visibility: isPrivate ? "private" : "public",
         unchanged,
         draftId: draft.id,
         slug: slug || existingDraft?.slug || null,
         versionId,
         versionNumber,
+        harness: (unchanged ? currentVersion.harness : metadata.harness) ?? null,
+        model: (unchanged ? currentVersion.model : metadata.model) ?? null,
         title
       };
+      if (operationId) {
+        await client.query(
+          "INSERT INTO upload_operations (account_id, operation_id, fingerprint, receipt) VALUES ($1, $2, $3, $4)",
+          [accountId, operationId, fingerprint, receipt]
+        );
+      }
+      return receipt;
     });
 
     const urlOptions = {
@@ -407,24 +646,23 @@ async function handleUpload(req, res, next) {
       publicBaseUrl: config.publicBaseUrl,
       requestBaseUrl: getRequestBaseUrl(req)
     };
-    const publicUrl = getDraftPublicUrl(urlOptions);
+    const target = { id: result.draftId, slug: result.slug, is_private: result.visibility === "private" };
+    const publicUrl = draftUrl(target, urlOptions.requestBaseUrl);
     const multiPage = pages.length > 1;
 
     res.status(result.created ? 201 : 200).json({
       ok: true,
       ...result,
-      requestId,
+      operationId, requestId,
       contentHash: validation.contentHash,
       totalBytes: validation.totalBytes,
-      account: capabilities.signedIn
-        ? { id: req.auth.account_id, name: req.auth.account_name }
-        : null,
+      account: { id: req.auth.account_id, name: req.auth.account_name },
       publicUrl,
       rawUrl: getDraftRawUrl(urlOptions),
       // Built from the draft ID, which never moves: a slug can be renamed
       // and later claimed by another draft. Multi-page URLs end in "/" so
       // relative links between pages resolve.
-      versionUrl: `${getDraftPublicUrl({ ...urlOptions, draftId: result.draftId })}/v/${
+      versionUrl: `${draftUrl(target, urlOptions.requestBaseUrl, true)}/v/${
         result.versionNumber
       }${multiPage ? "/" : ""}`,
       pages: multiPage
@@ -473,8 +711,8 @@ async function insertVersion(client, {
   if (!existingDraft) {
     await client.query(
       `
-        INSERT INTO drafts (id, account_id, title, description, repo_org, repo_name, repo_host, slug)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        INSERT INTO drafts (id, account_id, title, description, repo_org, repo_name, repo_host, slug, is_private, disabled_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
       `,
       [
         draft.id,
@@ -484,7 +722,7 @@ async function insertVersion(client, {
         cleanText(metadata.repoOrg),
         cleanText(metadata.repoName),
         cleanText(metadata.repoHost),
-        slug
+        slug, draft.is_private, draft.is_private ? new Date() : null
       ]
     );
   }
@@ -500,10 +738,10 @@ async function insertVersion(client, {
         created_by_api_key_id, source_ip, user_agent, cli_version,
         git_branch, git_commit_sha, original_filename,
         git_commit_subject, git_dirty, request_id, has_inline_script,
-        external_image_hosts, ci_run_url, ci_actor, page_count
+        external_image_hosts, ci_run_url, ci_actor, page_count, title, harness, model
       )
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-              $14, $15, $16, $17, $18, $19, $20, $21)
+              $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
     `,
     [
       versionId,
@@ -526,7 +764,7 @@ async function insertVersion(client, {
       JSON.stringify(externalImageHosts),
       cleanText(metadata.ciRunUrl),
       cleanText(metadata.ciActor),
-      pages.length
+      pages.length, title, metadata.harness ?? null, metadata.model ?? null
     ]
   );
 
@@ -571,14 +809,21 @@ async function handleCheck(req, res, next) {
     const capabilities = uploadCapabilities(req);
     const report = {
       ok: true,
-      account: capabilities.signedIn
-        ? { id: req.auth.account_id, name: req.auth.account_name, apiKeyName: req.auth.name }
-        : null,
+      account: { id: req.auth.account_id, name: req.auth.account_name, apiKeyName: req.auth.name },
       flags: capabilities.flags,
       limits: { maxBytes: capabilities.maxBytes, maxPages: capabilities.maxPages },
       capabilities: {
-        inlineScripts: capabilities.inlineScripts,
+        // Always true now; kept for older CLIs that print it.
+        inlineScripts: true,
         fullAccess: capabilities.fullAccess,
+        privateDrafts: true,
+        safeUpdates: true,
+        versionAttribution: true,
+        repoEdits: true,
+        versionDiffs: true,
+        comparisons: true,
+        inlineModules: true,
+        inlineHandlers: true,
         multiPage: capabilities.maxPages > 1,
         customUrls: capabilities.customUrls,
         externalAssets: "https images, video, audio, fonts, and stylesheets",
@@ -620,18 +865,15 @@ async function handleCheck(req, res, next) {
 // What this request may publish. Shared by uploads and /api/check so a
 // passing check means the upload passes too.
 function uploadCapabilities(req) {
-  const signedIn = req.isAuthenticatedUpload;
-  const flags = signedIn ? req.auth.flags || [] : [];
+  const flags = req.auth.flags || [];
   const { limits } = config;
-  const fullAccess = signedIn && config.fullAccessAccountIds.includes(req.auth.account_id);
+  const fullAccess = config.fullAccessAccountIds.includes(req.auth.account_id);
   return {
-    signedIn,
     flags,
-    maxBytes: uploadMaxBytes({ signedIn, largeUploads: flags.includes(FLAGS.largeUploads), fullAccess }),
-    maxPages: signedIn ? limits.maxPages : 1,
-    inlineScripts: signedIn,
-    customUrls: flags.includes(FLAGS.customUrls),
-    fullAccess
+    fullAccess,
+    maxBytes: uploadMaxBytes({ largeUploads: flags.includes(FLAGS.largeUploads), fullAccess }),
+    maxPages: limits.maxPages,
+    customUrls: flags.includes(FLAGS.customUrls)
   };
 }
 
@@ -736,15 +978,22 @@ async function serveDraft(req, res, { ref, segments }) {
     versionNumber = Number(parts[1]);
     parts = parts.slice(2);
   }
+  const { draft, version } = await findDraftVersion(ref, versionNumber, ownerId(req, await optionalAuth(req)));
+  if (!draft || !version) return sendNotFound(res);
+  return servePages(req, res, draft, version, parts);
+}
+
+// Shares and previews grant one version only, without the draft's history or storage bridge.
+function servePrivateVersion(req, res, version) {
+  if (!req.path.endsWith("/") && !req.params.path) return redirectWithSlash(req, res);
+  const draft = { id: version.draft_id, account_id: version.account_id, is_private: true, versionOnly: true };
+  return servePages(req, res, draft, version, req.params.path || [""]);
+}
+
+async function servePages(req, res, draft, version, parts) {
   const rawWithSlash = parts[0] === "raw" && parts.length === 2 && parts[1] === "";
   const raw = parts[0] === "raw" && (parts.length === 1 || rawWithSlash);
-  if (raw) {
-    parts = [""];
-  }
-
-  const { draft, version } = await findPublicDraftVersion(ref, versionNumber);
-  if (!draft || !version) return sendNotFound(res);
-
+  if (raw) parts = [""];
   const multiPage = Number(version.page_count || 1) > 1;
   const pagePath = parts.join("/");
 
@@ -772,7 +1021,7 @@ async function serveDraft(req, res, { ref, segments }) {
   if (!page) return sendNotFound(res);
   if (page.path === `${pagePath}/index.html`) return redirectWithSlash(req, res);
 
-  return sendPage(res, { draft, version, page });
+  return sendPage(res, { draft, version, page, req });
 }
 
 // `page` is the version row for index.html, or a draft_pages row.
@@ -780,6 +1029,12 @@ async function sendPage(res, { draft, version, page, req, raw = false }) {
   const html = await getHtmlObject(page.object_key);
   res.setHeader("X-Postplan-Draft-Id", draft.id);
   res.setHeader("X-Postplan-Draft-Version", String(Number(version.version_number)));
+  if (draft.is_private) {
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'self'");
+    res.vary("Cookie").vary("Authorization");
+  }
   if (!raw && config.fullAccessAccountIds.includes(draft.account_id)) {
     return sendFullAccessPage(req, res, { draft, version, html });
   }
@@ -790,10 +1045,7 @@ async function sendPage(res, { draft, version, page, req, raw = false }) {
     page.has_inline_script === true &&
     Boolean(version.created_by_api_key_id) &&
     version.created_by_api_key_id !== publicUploadAuth.id;
-  res.setHeader(
-    "Content-Security-Policy",
-    draftContentSecurityPolicy({ allowInlineScripts })
-  );
+  res.append("Content-Security-Policy", draftContentSecurityPolicy({ allowInlineScripts }));
   res.type("html").send(html);
 }
 
@@ -801,8 +1053,8 @@ async function sendPage(res, { draft, version, page, req, raw = false }) {
 // Pages of a multi-page draft are served directly so relative links resolve,
 // with the same opaque-origin sandbox applied by CSP.
 async function sendFullAccessPage(req, res, { draft, version, html }) {
-  if (Number(version.page_count || 1) > 1) {
-    res.setHeader("Content-Security-Policy", `sandbox ${FULL_ACCESS_SANDBOX}`);
+  if (draft.versionOnly || Number(version.page_count || 1) > 1) {
+    res.append("Content-Security-Policy", `sandbox ${FULL_ACCESS_SANDBOX}`);
     return res.type("html").send(html);
   }
   const versions = await pool.query(
@@ -871,17 +1123,17 @@ function draftContentSecurityPolicy({ allowInlineScripts = false } = {}) {
 }
 
 // `ref` is a draft ID or a custom URL slug; the formats never overlap.
-async function findPublicDraftVersion(ref, versionNumber) {
+async function findDraftVersion(ref, versionNumber, accountId) {
   const draftResult = await pool.query(
     `
       SELECT *
       FROM drafts
       WHERE (id = $1 OR slug = $1)
         AND deleted_at IS NULL
-        AND disabled_at IS NULL
+        AND NOT access_disabled AND ((disabled_at IS NULL AND NOT is_private) OR (is_private AND drafts.account_id = $2))
       LIMIT 1
     `,
-    [ref]
+    [ref, accountId]
   );
 
   const draft = draftResult.rows[0] || null;
@@ -946,19 +1198,17 @@ async function requireAuth(req, res, next) {
   next();
 }
 
-// Uploads work without a key, but a key that is presented and rejected fails
-// loudly: silently publishing anonymously would drop ownership and scripts.
-async function optionalUploadAuth(req, res, next) {
-  const presented = Boolean(req.get("authorization"));
+// Uploads and /api/check need an account API key. The error tells the CLI
+// user how to get one.
+async function requireUploadAuth(req, res, next) {
   const auth = await optionalAuth(req);
-  if (presented && !auth) {
-    return res.status(401).json({
-      ok: false,
-      error: "API key was rejected. Run `postplan auth login` for a new key."
-    });
+  if (!auth) {
+    const error = req.get("authorization")
+      ? "API key was rejected. Run `postplan auth login` for a new key."
+      : "Uploads need an account. Run `postplan auth login`, then try again.";
+    return res.status(401).json({ ok: false, error });
   }
-  req.isAuthenticatedUpload = Boolean(auth);
-  req.auth = auth || publicUploadAuth;
+  req.auth = auth;
   next();
 }
 
@@ -969,10 +1219,9 @@ async function optionalAuth(req) {
   return findApiKeyByToken(match[1].trim());
 }
 
-function httpError(statusCode, message) {
-  const error = new Error(message);
-  error.statusCode = statusCode;
-  return error;
+function ownerId(req, auth) {
+  if (getDraftRefFromRequest(req)) return null;
+  return auth?.account_id || readSession(req)?.accountId || null;
 }
 
 function readAsset(name) {

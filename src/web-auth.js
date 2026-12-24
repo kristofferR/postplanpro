@@ -63,6 +63,22 @@ export function readSession(req) {
   return payload?.accountId ? payload : null;
 }
 
+// A sandboxed frame has an opaque origin. After its first navigation the
+// browser omits the Lax session cookie. This partitioned, read-only credential
+// works only on the preview route, which checks board membership on every GET.
+const PREVIEW_COOKIE = "__Host-postplan_preview";
+
+export function previewCookie(accountId) {
+  const seconds = accountId ? 1800 : 0;
+  const token = accountId ? signToken({ viewer: accountId }, requireSecret(), seconds) : "";
+  return `${PREVIEW_COOKIE}=${token}; Path=/; Secure; HttpOnly; SameSite=None; Partitioned; Max-Age=${seconds}`;
+}
+
+export function previewViewer(req) {
+  if (!config.sessionSecret || req.get("sec-fetch-dest") !== "iframe") return null;
+  return verifyToken(readCookie(req, PREVIEW_COOKIE), config.sessionSecret)?.viewer || null;
+}
+
 export function readAuthState(req) {
   if (!config.sessionSecret) return null;
   const token = readCookie(req, AUTH_STATE_COOKIE);

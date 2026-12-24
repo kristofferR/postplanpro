@@ -1,3 +1,10 @@
+import { readFileSync } from "node:fs";
+import { library } from "./dashboard.js";
+import { accessLabel, accountMenu, brand, escapeHtml, icon } from "./web-ui.js";
+
+const styles = readFileSync(new URL("./assets/web.css", import.meta.url), "utf8");
+const interactions = readFileSync(new URL("./assets/web.js", import.meta.url), "utf8");
+
 // Server-rendered dashboard pages. These are postplan's own UI (apex domain
 // only) — unlike draft serving they may use inline styles/JS freely; the
 // draft-serving CSP never applies here.
@@ -7,11 +14,10 @@ export function renderSignIn({ next }) {
   return webPage({
     title: "Sign in — Postplan",
     body: `
-      <main class="narrow center">
-        <h1>Postplan</h1>
-        <p class="muted">Sign in to see the drafts you've published.</p>
-        <p><a class="button" href="${escapeHtml(target)}">Continue with shoo</a></p>
-        <p class="muted small">Publishing from the CLI stays anonymous unless you attach a key.</p>
+      <main class="signin">
+        <h1>${brand()}</h1>
+        <p class="muted">Sign in to open your drafts and comparisons.</p>
+        <a class="button" href="${escapeHtml(target)}">Continue with shoo ${icon("next")}</a>
       </main>
     `
   });
@@ -30,68 +36,68 @@ export function renderAuthError({ message }) {
   });
 }
 
-export function renderDashboard({ session, drafts }) {
-  const groups = groupByRepo(drafts);
-  const sections = groups
-    .map(
-      (group) => `
-        <section>
-          <h2>${escapeHtml(group.label)}${
-            group.href
-              ? ` <a class="small repo-link" href="${escapeHtml(group.href)}" target="_blank" rel="noopener noreferrer">GitHub ↗</a>`
-              : ""
-          }</h2>
-          ${group.drafts.map(renderDraftRow).join("\n")}
-        </section>
-      `
-    )
-    .join("\n");
-
-  return webPage({
-    title: "My drafts — Postplan",
-    header: pageHeader({ session, active: "dashboard" }),
-    body: `
-      <main>
-        <h1>My drafts</h1>
-        ${
-          drafts.length
-            ? sections
-            : `<p class="muted">No drafts yet. Publish one with <code>postplan upload plan.html</code> using a key from <a href="/cli/auth">CLI setup</a>.</p>`
-        }
-      </main>
-    `
-  });
+export function renderDashboard(options) {
+  return webPage(library(options));
 }
 
-export function renderDraftDetail({ session, draft, versions }) {
-  const rows = versions
-    .map(
-      (v) => `
-        <tr>
-          <td><a href="${escapeHtml(draft.versionBaseUrl)}/v/${Number(v.version_number)}" target="_blank" rel="noopener noreferrer">v${Number(v.version_number)}</a></td>
-          <td>${escapeHtml(v.git_commit_subject || "")}${v.git_dirty ? ' <span class="pill warn">dirty</span>' : ""}</td>
-          <td class="muted">${escapeHtml(v.git_branch || "")} ${escapeHtml((v.git_commit_sha || "").slice(0, 7))}</td>
-          <td class="muted">${escapeHtml(formatDate(v.created_at))}</td>
-        </tr>
-      `
-    )
-    .join("\n");
-
+export function renderDraftDetail({ session, draft, versions, shares = [] }) {
+  const base = "/dashboard/drafts/" + escapeHtml(draft.draftId);
+  const isPrivate = draft.visibility === "private";
+  const latest = versions[0]?.version_number;
+  const pinned = number => escapeHtml(draft.versionBaseUrl) + "/v/" + Number(number);
+  const rows = versions.map(v => {
+    const n = Number(v.version_number);
+    const author = [v.harness, v.model].filter(Boolean).join(" · ");
+    const git = [v.git_branch, v.git_commit_sha?.slice(0, 7), v.git_dirty ? "Uncommitted changes" : null].filter(Boolean);
+    return `<li class="revision">
+      <div><div class="revision-name">
+        ${draft.disabled ? "v" + n : `<a href="${pinned(n)}" target="_blank" rel="noopener noreferrer">v${n}</a>`}
+        ${n === latest ? '<span class="latest">Latest</span>' : ""}
+        ${escapeHtml(v.git_commit_subject || "")}
+      </div>
+      <div class="secondary">${author ? escapeHtml(author) + " · " : ""}${Math.ceil(v.file_size / 1024)} KiB · ${escapeHtml(formatDate(v.created_at))} UTC
+        ${git.length ? " · " + escapeHtml(git.join(" · ")) : ""}</div></div>
+      ${draft.disabled ? "" : `<div class="row-actions">
+        ${n > 1 ? `<a class="changes-link" rel="nofollow" href="/changes/${escapeHtml(draft.draftId)}/${n - 1}/${n}">Changes</a>` : ""}
+        <button class="icon-button" data-copy="${pinned(n)}/" title="Copy link to v${n}" aria-label="Copy link to v${n}">${icon("copy")}</button></div>`}
+    </li>`;
+  }).join("");
   return webPage({
-    title: `${draft.title} — Postplan`,
+    title: draft.title + " · Postplan",
     header: pageHeader({ session, active: "dashboard" }),
-    body: `
-      <main>
-        <p class="small"><a href="/dashboard">← My drafts</a></p>
-        <h1>${escapeHtml(draft.title)}</h1>
-        ${draft.description ? `<p class="muted">${escapeHtml(draft.description)}</p>` : ""}
-        <p><a href="${escapeHtml(draft.publicUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(draft.publicUrl)}</a></p>
-        <table>
-          <tr><th>Version</th><th>Commit</th><th>Ref</th><th>Published</th></tr>
-          ${rows}
-        </table>
-      </main>
-    `
+    body: `<main class="detail">
+      <a class="back" href="/dashboard">${icon("back")} All drafts</a>
+      <h1>${escapeHtml(draft.title)}</h1>
+      <div class="detail-meta">${accessLabel(draft)}
+        ${draft.disabled ? "" : `<a class="address" href="${escapeHtml(draft.publicUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(draft.publicUrl.replace(/^https?:\/\//, ""))}</a>`}
+        ${draft.project ? `<span>${escapeHtml(draft.project)}</span>` : ""}
+        ${draft.repo ? `<span>${escapeHtml(draft.repo)}</span>` : ""}
+        ${draft.sourceThread ? `<a href="${escapeHtml(draft.sourceThread)}">Source thread ${icon("open")}</a>` : ""}
+      </div>
+      ${draft.description ? `<p>${escapeHtml(draft.description)}</p>` : ""}
+      ${draft.disabled ? "" : `<div class="controls">
+        <a class="button" href="${escapeHtml(draft.publicUrl)}" target="_blank" rel="noopener noreferrer">Open draft ${icon("open")}</a>
+        ${copyButton(draft.publicUrl, "Copy latest")}
+        ${latest ? copyButton(draft.versionBaseUrl + "/v/" + latest + "/", "Cite v" + latest) : ""}
+      </div>
+      <p class="small muted">${isPrivate ? "Only you can open these links. Create a share link to give someone access to one version." : "Anyone with the link can read every version."}</p>
+      ${isPrivate ? `<section><h2>Share a version</h2>
+        <form method="post" action="${base}/share" class="controls">
+          <select name="version" aria-label="Version">${versions.map(v => `<option value="${Number(v.version_number)}">v${Number(v.version_number)}</option>`).join("")}</select>
+          <select name="days" aria-label="Expiry"><option value="7">7 days</option><option value="30">30 days</option><option value="">Until revoked</option></select>
+          <button class="action">${icon("plus")}Create share link</button>
+        </form>
+        ${shares.map(share => `<form class="row share-row" action="${base}/revoke" method="post">
+          <span>v${share.version} · Created ${formatDate(share.createdAt)} UTC<span class="secondary">${share.expiresAt ? "Expires " + formatDate(share.expiresAt) + " UTC" : "No expiry"}</span></span>
+          <button class="linklike" name="share" value="${escapeHtml(share.id)}">Revoke</button></form>`).join("")}
+      </section>` : ""}
+      <details class="access-controls"><summary>Access controls ${icon("down")}</summary>
+        <p>These changes are permanent. Readers may still have saved copies.</p><div class="controls">
+        ${isPrivate ? "" : `<form action="${base}/private" method="post" data-confirm="Make every version private? This cannot be undone."><button class="action">Make all versions private</button></form>`}
+        <form action="${base}/disable" method="post" data-confirm="Permanently disable every link, including your own?"><button class="action danger">Disable all links</button></form></div>
+      </details>`}
+      <section id="history"><h2>Version history <span class="total">${versions.length}</span></h2><ol>${rows}</ol></section>
+    </main>`
   });
 }
 
@@ -101,8 +107,8 @@ export function renderCliAuth({ session, keys = [] }) {
       (key) => `
         <tr>
           <td>${escapeHtml(key.name)}</td>
-          <td class="muted">${escapeHtml(formatDate(key.created_at))}</td>
-          <td class="muted">${key.last_used_at ? escapeHtml(formatDate(key.last_used_at)) : "never used"}</td>
+          <td class="muted mono small">${escapeHtml(formatDate(key.created_at))}</td>
+          <td class="muted mono small">${key.last_used_at ? escapeHtml(formatDate(key.last_used_at)) : "never used"}</td>
           <td>
             <form method="post" action="/cli/auth/keys/${escapeHtml(key.id)}/revoke">
               <button class="linklike" type="submit">Revoke</button>
@@ -162,84 +168,102 @@ export function renderCliAuthKey({ session, token, keyName }) {
   });
 }
 
-function renderDraftRow(draft) {
-  // The title is the one-click "open the plan" action (new tab); the internal
-  // detail/version-history screen hangs off the separate Details link.
-  return `
-    <div class="row">
-      <div>
-        <a class="row-title" href="${escapeHtml(draft.publicUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(draft.title)}</a>
-        ${draft.disabled ? '<span class="pill warn">disabled</span>' : ""}
-        ${draft.description ? `<div class="muted small">${escapeHtml(draft.description)}</div>` : ""}
-      </div>
-      <div class="row-meta muted small">
-        <a href="/dashboard/drafts/${escapeHtml(draft.draftId)}">Details</a> ·
-        v${draft.latestVersionNumber ?? "—"} · ${draft.versionCount} version${draft.versionCount === 1 ? "" : "s"} · ${escapeHtml(formatDate(draft.updatedAt))}
-      </div>
-    </div>
-  `;
+export function renderShare(share, draftId) {
+  return webPage({
+    title: "Share version",
+    body: `<main class="narrow">
+      <h1>Share v${share.version}</h1>
+      <p>Anyone with this link can open this version${share.expiresAt ? " until " + formatDate(share.expiresAt) + " UTC" : ""}. Copy it now. You can revoke it from the draft.</p>
+      <p class="break"><a href="${escapeHtml(share.url)}" rel="noreferrer">${escapeHtml(share.url)}</a></p>
+      ${copyButton(share.url,"Copy link")}
+      <p><a href="/dashboard/drafts/${escapeHtml(draftId)}">Back to draft</a></p>
+    </main>`
+  });
 }
 
-function groupByRepo(drafts) {
-  const map = new Map();
-  for (const draft of drafts) {
-    const hasRepo = draft.repoOrg && draft.repoName;
-    const key = hasRepo ? `${draft.repoOrg}/${draft.repoName}` : "";
-    if (!map.has(key)) {
-      // Drafts uploaded by pre-0.0.3 CLIs have no repo_host; default those to
-      // github.com so the one-click repo link still works. Any member draft
-      // with a recorded host upgrades the group's link below.
-      map.set(key, {
-        label: hasRepo ? key : "No repository",
-        href: hasRepo
-          ? `https://${draft.repoHost || "github.com"}/${draft.repoOrg}/${draft.repoName}`
-          : null,
-        drafts: []
+function copyButton(url, label) {
+  return `<button class="action" type="button" data-copy="${escapeHtml(url)}">${label}</button>`;
+}
+
+export function renderActionError(message) {
+  return webPage({
+    title: "Could not complete this action",
+    body: `<main class="narrow"><h1>Could not complete this action</h1>
+      <p>${escapeHtml(message)}</p><a href="/dashboard">Return to drafts</a></main>`
+  });
+}
+
+export function renderChanges({ base, from, to, changes }) {
+  const title = `Changes from v${from} to v${to}`;
+  const files = changes.map(({ path, status, hunks }) => {
+    const parts = hunks?.map(hunk => {
+      const lines = hunk.lines.map(line => {
+        const kind = line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : "";
+        return `<span class="${kind}">${escapeHtml(line)}</span>`;
       });
-    }
-    const group = map.get(key);
-    if (hasRepo && draft.repoHost) {
-      group.href = `https://${draft.repoHost}/${draft.repoOrg}/${draft.repoName}`;
-    }
-    group.drafts.push(draft);
-  }
-  // Repo groups first (already newest-first within), "No repository" last.
-  return [...map.entries()].sort(([a], [b]) => (a === "") - (b === "")).map(([, g]) => g);
+      return `<pre class="patch"><span class="muted">@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@</span>
+${lines.join("\n")}</pre>`;
+    });
+    return `<section><h2>${escapeHtml(path)} · ${status}</h2>
+      ${parts ? parts.join("") : "<p>Preview unavailable. Download both versions to compare this page.</p>"}</section>`;
+  });
+  return webPage({
+    title,
+    scripts: false,
+    body: `<main><h1>${title}</h1>
+      <div class="controls"><a href="${escapeHtml(base)}/v/${from}/">Open v${from}</a>
+        <a href="${escapeHtml(base)}/v/${to}/">Open v${to}</a></div>
+      ${files.join("") || "<p>The HTML is identical.</p>"}</main>`
+  });
 }
 
-function pageHeader({ session = {}, active }) {
-  // Claims arrive via shoo's verified id_token, but only render an avatar for
-  // plain https URLs anyway.
-  const avatar =
-    typeof session.pictureUrl === "string" && session.pictureUrl.startsWith("https://")
-      ? `<img class="avatar" src="${escapeHtml(session.pictureUrl)}" alt="" referrerpolicy="no-referrer">`
-      : "";
-  // The email is PII: render it blurred until hover/focus (shoo's own /me
-  // pattern) so it never leaks on screenshares or streams. A user with no
-  // Google display name gets their email as the account name — in that case
-  // skip the plain name and show only the blurred email.
-  const name =
-    session.accountName && session.accountName !== session.email
-      ? `<span class="muted small">${escapeHtml(session.accountName)}</span>`
-      : "";
-  const email = session.email
-    ? `<span class="muted small pii" tabindex="0" title="Hover to reveal">${escapeHtml(session.email)}</span>`
-    : "";
+export function renderComparison(board, session) {
+  const entries = board.entries.map(entry => {
+    if (entry.unavailable) return `<section><h2>${entry.letter} · Unavailable</h2></section>`;
+    const picked = entry.pickedVersion;
+    const later = entry.latest > entry.version;
+    return `<section>
+      <div class="proposal-head">
+        <h2><strong>${entry.letter}</strong> <a href="${escapeHtml(entry.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(entry.title)} · v${entry.version} ↗</a></h2>
+        ${board.owner && picked !== entry.version ? `<form method="post" action="/c/${board.id}/pick">
+          <input type="hidden" name="versionId" value="${escapeHtml(entry.versionId)}">
+          <button class="action" name="letter" value="${entry.letter}">Pick ${entry.letter}</button></form>` : ""}
+      </div>
+      ${picked ? `<p class="chosen">✓ <a href="${escapeHtml(entry.pickedUrl)}" rel="noreferrer">Picked ${entry.letter} at v${picked}</a>
+        ${picked !== entry.version ? ` · <a rel="nofollow" href="/changes/${escapeHtml(entry.draftId)}/${picked}/${entry.version}">Changes since pick</a>` : ""}</p>` : ""}
+      ${later ? `<div class="controls small"><a href="${escapeHtml(entry.latestUrl)}" target="_blank" rel="noopener noreferrer">View newer v${entry.latest} ↗</a>
+        <a rel="nofollow" href="/changes/${escapeHtml(entry.draftId)}/${entry.version}/${entry.latest}">Changes</a>
+        ${board.owner ? `<form method="post" action="/c/${board.id}/add">
+          <input type="hidden" name="ref" value="${escapeHtml(entry.draftId)}">
+          <button class="linklike" name="version" value="${entry.latest}">Use v${entry.latest}</button></form>` : ""}</div>` : ""}
+      <iframe title="Proposal ${entry.letter}" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox" loading="lazy"
+        referrerpolicy="no-referrer" src="${escapeHtml(entry.previewUrl || entry.url)}"></iframe>
+    </section>`;
+  }).join("");
+  return webPage({
+    title: board.title,
+    header: board.owner ? pageHeader({ session, active: "dashboard" }) : "",
+    body: `<main class="comparison">
+      <h1>${escapeHtml(board.title)}</h1>
+      <div class="controls"><span class="muted">${board.isPublic ? "Public" : "Only you"} · ${board.entries.length} proposals</span>
+      ${copyButton("/c/" + board.id, "Copy comparison link")}</div>
+      ${board.owner ? `<details><summary>Add a proposal</summary>
+        <form class="controls" method="post" action="/c/${board.id}/add">
+          <input name="ref" aria-label="Draft ID or slug" placeholder="Draft ID or slug" required>
+          <button class="action">Add latest version</button>
+        </form>
+        <p class="small">Agents can submit with <code>postplan compare add ${board.id} &lt;draft&gt;</code>. A new version keeps the same letter.</p>
+      </details>` : ""}
+      <div class="proposals">${entries}</div>
+    </main>`
+  });
+}
 
-  return `
-    <header class="top">
-      <nav>
-        <a href="/dashboard" class="${active === "dashboard" ? "active" : ""}">My drafts</a>
-        <a href="/cli/auth" class="${active === "cli" ? "active" : ""}">CLI setup</a>
-      </nav>
-      <form method="post" action="/auth/sign-out">
-        ${avatar}
-        ${name}
-        ${email}
-        <button class="linklike" type="submit">Sign out</button>
-      </form>
-    </header>
-  `;
+function pageHeader({ session, active }) {
+  return `<header class="top"><nav>${brand()}
+    <a href="/dashboard" class="${active === "dashboard" ? "active" : ""}">Drafts</a>
+    <a href="/cli/auth" class="${active === "cli" ? "active" : ""}">CLI setup</a>
+  </nav>${accountMenu(session)}</header>`;
 }
 
 function formatDate(value) {
@@ -247,7 +271,7 @@ function formatDate(value) {
   return Number.isNaN(date.getTime()) ? "" : date.toISOString().slice(0, 16).replace("T", " ");
 }
 
-function webPage({ title, body, header = "" }) {
+function webPage({ title, body, header = "", scripts = true }) {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -256,49 +280,11 @@ function webPage({ title, body, header = "" }) {
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="alternate icon" href="/favicon.png" type="image/png">
   <title>${escapeHtml(title)}</title>
-  <style>
-    body { margin: 0; background: #f8fafc; color: #111827; font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-    main { max-width: 860px; margin: 32px auto 80px; padding: 0 20px; }
-    main.narrow { max-width: 560px; }
-    main.center { text-align: center; margin-top: 96px; }
-    h1 { font-size: 30px; margin: 0 0 14px; }
-    h2 { font-size: 17px; margin: 30px 0 6px; }
-    p { line-height: 1.6; }
-    a { color: #1d4ed8; }
-    code { background: #eef2f7; border: 1px solid #d1d5db; border-radius: 5px; padding: 1px 5px; font-size: 14px; }
-    .muted { color: #6b7280; }
-    .small { font-size: 13px; }
-    .button { display: inline-block; background: #111827; color: #fff; border: 0; border-radius: 8px; padding: 10px 18px; font-size: 15px; text-decoration: none; cursor: pointer; }
-    .linklike { background: none; border: 0; color: #1d4ed8; cursor: pointer; font-size: 13px; padding: 0; margin-left: 10px; text-decoration: underline; }
-    .top { display: flex; justify-content: space-between; align-items: center; max-width: 860px; margin: 0 auto; padding: 14px 20px; border-bottom: 1px solid #e5e7eb; }
-    .top nav a { margin-right: 16px; text-decoration: none; color: #374151; }
-    .top nav a.active { color: #111827; font-weight: 600; }
-    .top form { display: inline-flex; align-items: center; gap: 8px; }
-    .avatar { width: 26px; height: 26px; border-radius: 50%; vertical-align: middle; }
-    .repo-link { font-weight: 400; text-decoration: none; margin-left: 6px; }
-    .row-meta a { color: #6b7280; }
-    .pii { filter: blur(4px); border-radius: 3px; transition: filter .15s ease; cursor: pointer; }
-    .pii:hover, .pii:focus { filter: none; outline: none; }
-    .row { display: flex; justify-content: space-between; gap: 14px; align-items: baseline; padding: 10px 0; border-bottom: 1px solid #e5e7eb; }
-    .row-title { font-weight: 600; text-decoration: none; }
-    .row-meta { white-space: nowrap; }
-    .pill { font-size: 11px; border-radius: 999px; padding: 2px 8px; margin-left: 6px; }
-    .pill.warn { background: #fef3c7; color: #92400e; }
-    table { width: 100%; border-collapse: collapse; margin-top: 14px; }
-    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #e5e7eb; font-size: 14px; }
-    th { color: #6b7280; font-weight: 600; font-size: 12px; text-transform: uppercase; }
-    .keybox { display: flex; gap: 10px; align-items: center; background: #fff; border: 1px solid #d1d5db; border-radius: 8px; padding: 14px; margin: 14px 0; }
-    .keybox code { flex: 1; word-break: break-all; background: none; border: 0; font-size: 15px; }
-  </style>
+  <meta name="color-scheme" content="dark">
+  <style>${styles}</style>
 </head>
-<body>${header}${body}</body>
+<body>${header}${body}
+${scripts ? `<div id="notice" role="status"></div><script>${interactions}</script>` : ""}
+</body>
 </html>`;
-}
-
-function escapeHtml(value) {
-  return String(value)
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
 }
