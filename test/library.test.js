@@ -15,9 +15,18 @@ test("repository filters keep equal paths on different hosts separate", () => {
   assert.equal(legacy.current.href, "https://github.com/acme/web");
 });
 
-test("search keeps whole words at section boundaries and bounds unbroken text", async () => {
-  process.env.DATABASE_URL = "postgres://127.0.0.1:1/unused";
-  const { searchSections } = await import("../src/search.js");
+process.env.DATABASE_URL = "postgres://127.0.0.1:1/unused";
+const { searchSections } = await import("../src/search.js");
+
+test("search joins inline text and separates blocks, line breaks and table cells", () => {
+  const html = "<h2>Foo<em>bar</em></h2>one<div>foo<strong>bar</strong></div>two<br>three" +
+    "<p>four <span>five</span></p><table><tr><td>six</td><td>seven</td></tr></table>";
+  const [section] = searchSections([{ path: "index.html", html }]);
+  assert.equal(section.heading, "Foobar");
+  assert.equal(section.body, "one foobar two three four five six seven");
+});
+
+test("search keeps whole words at section boundaries and bounds unbroken text", () => {
   const html = "<h2>Title</h2>" + "x ".repeat(7998) + "needle " + "z".repeat(15999) + "😀";
   const sections = searchSections([{ path: "index.html", html }]);
   assert.equal(sections[1].body, "needle");

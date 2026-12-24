@@ -417,12 +417,6 @@ async function comparisonReceipt(req, res, id, accountId) {
   res.json({ ok: true, url: `${base}/c/${id}`, ...comparison });
 }
 
-function checkVisibility(requested, isPrivate) {
-  if (requested && isPrivate !== (requested === "private")) {
-    throw httpError(409, "Visibility mismatch. Use the privacy controls or publish a separate draft with --new.");
-  }
-}
-
 async function handleUpload(req, res, next) {
   try {
     const { filename, metadata = {}, draftId, description, operationId, expectedVersion, copyFrom } = req.body || {};
@@ -499,6 +493,7 @@ async function handleUpload(req, res, next) {
         ...(metadata.repoExplicit === true ? [metadata.repoOrg, metadata.repoName, metadata.repoHost] : []),
         ...(metadata.harness || metadata.model ? [metadata.harness, metadata.model] : [])]));
       const accountId = req.auth.account_id;
+      let saved;
       if (operationId) {
         await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [JSON.stringify([accountId, operationId])]);
         const { rows } = await client.query(
@@ -507,21 +502,16 @@ async function handleUpload(req, res, next) {
         );
         if (rows.length) {
           if (rows[0].fingerprint !== fingerprint) throw httpError(409, "Operation ID was used for a different upload.", { code: "operation_conflict" });
-          const saved = rows[0].receipt;
-          const [draft] = await lockUploadDrafts(client, accountId, saved.draftId);
-          if (!draft || draft.access_disabled || (draft.disabled_at && !draft.is_private)) {
-            throw httpError(409, "The original upload was deleted or disabled. No new draft was created.");
-          }
-          checkVisibility(visibility, draft.is_private);
-          return { ...saved, slug: draft.slug, visibility: draft.is_private ? "private" : "public" };
+          saved = rows[0].receipt;
         }
       }
-      // A slug is the draft's portable identity: the same slug updates the
-      // same draft from any machine. A draftId sent with it must name that
-      // same draft; with a free slug, draftId names the draft to rename.
-      const drafts = await lockUploadDrafts(client, accountId, draftId, slug, sources);
-      const slugDraft = slug && drafts.find(d => d.slug === slug);
-      if (!slugDraft && isDraftId(slug)) throw httpError(422, slugProblem(slug));
+      // Replay by immutable ID even if the slug moved. Check the current
+      // audience of every source under the same locks as a fresh upload.
+      const targetId = saved?.draftId ?? draftId;
+      const targetSlug = saved ? null : slug;
+      const drafts = await lockUploadDrafts(client, accountId, targetId, targetSlug, sources);
+      const slugDraft = targetSlug && drafts.find(d => d.slug === targetSlug);
+      if (!slugDraft && isDraftId(targetSlug)) throw httpError(422, slugProblem(targetSlug));
       if (slugDraft && slugDraft.account_id !== req.auth.account_id) {
         throw httpError(409, `The custom URL "${slug}" belongs to another account.`);
       }
@@ -532,9 +522,10 @@ async function handleUpload(req, res, next) {
         );
       }
 
-      const existingDraft = slugDraft || drafts.find(d => d.id === draftId);
-      if (draftId && !existingDraft) {
-        throw httpError(404, "Draft not found.");
+      const existingDraft = slugDraft || drafts.find(d => d.id === targetId);
+      if (!existingDraft && targetId) {
+        if (saved) throw httpError(409, "The original upload was deleted. No new draft was created.");
+        throw httpError(404, "Draft not found.", { code: "not_found" });
       }
 
       if (existingDraft?.access_disabled || (existingDraft?.disabled_at && !existingDraft.is_private)) throw httpError(409, "Draft is disabled.");
@@ -548,7 +539,15 @@ async function handleUpload(req, res, next) {
         if (source.is_private) requested = "private";
       }
       const isPrivate = existingDraft ? Boolean(existingDraft.is_private) : requested === "private";
-      checkVisibility(requested, isPrivate);
+      const currentVisibility = isPrivate ? "private" : "public";
+      if (requested && requested !== currentVisibility) {
+        if (saved) {
+          throw httpError(409, `Upload already committed to ${saved.draftId} v${saved.versionNumber}. The draft is currently ${currentVisibility}. No new upload was made.`,
+            { code: "visibility_conflict", committed: { ...saved, operationId }, currentVisibility });
+        }
+        throw httpError(409, "Visibility mismatch. Use the privacy controls or publish a separate draft with --new.");
+      }
+      if (saved) return { ...saved, slug: existingDraft.slug, visibility: currentVisibility };
       const currentVersion = existingDraft?.current_version_id
         ? (
             await client.query(
@@ -642,7 +641,7 @@ async function handleUpload(req, res, next) {
 
       const receipt = {
         created: !existingDraft,
-        visibility: isPrivate ? "private" : "public",
+        visibility: currentVisibility,
         unchanged,
         draftId: draft.id,
         slug: slug || existingDraft?.slug || null,

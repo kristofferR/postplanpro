@@ -2,6 +2,12 @@ import { parse } from "parse5";
 import { pool, withTransaction } from "./db.js";
 import { getHtmlObject } from "./storage.js";
 
+const blockTags = new Set([
+  "address", "article", "aside", "blockquote", "br", "caption", "dd", "details", "dialog", "div", "dl", "dt",
+  "fieldset", "figcaption", "figure", "footer", "form", "header", "hr", "legend", "li", "main", "menu", "nav",
+  "ol", "p", "pre", "section", "summary", "table", "td", "th", "tr", "ul"
+]);
+
 // Index static text only. Never evaluate a draft or load its images and scripts.
 // Chunk long sections to keep each PostgreSQL tsvector well below its size limit.
 export function searchSections(pages) {
@@ -11,7 +17,7 @@ export function searchSections(pages) {
     let anchor = "";
     let words = [];
     function flush() {
-      const body = words.join(" ").replace(/\s+/g, " ").trim();
+      const body = words.join("").replace(/\s+/g, " ").trim();
       if (!body && !heading) return;
       let start = 0;
       do {
@@ -27,8 +33,15 @@ export function searchSections(pages) {
       words = [];
     }
     const stack = [parse(html)];
+    const endHeading = Symbol();
+    const space = { nodeName: "#text", value: " " };
     while (stack.length) {
       const node = stack.pop();
+      if (node === endHeading) {
+        heading = words.join("").replace(/\s+/g, " ").trim().slice(0, 300).toWellFormed();
+        words = [];
+        continue;
+      }
       if (node.nodeName === "#text") {
         words.push(node.value);
         continue;
@@ -39,17 +52,11 @@ export function searchSections(pages) {
         flush();
         const id = node.attrs.find(a => a.name === "id")?.value;
         anchor = id && id.length <= 512 ? id.toWellFormed() : "";
-        const inline = [...node.childNodes].reverse();
-        while (inline.length) {
-          const child = inline.pop();
-          if (child.nodeName === "#text") words.push(child.value);
-          if (!["script", "style", "svg"].includes(child.tagName) && child.childNodes) {
-            for (let i = child.childNodes.length - 1; i >= 0; i--) inline.push(child.childNodes[i]);
-          }
-        }
-        heading = words.join("").trim().slice(0, 300).toWellFormed();
-        words = [];
-        continue;
+        stack.push(endHeading);
+      } else if (blockTags.has(node.tagName)) {
+        // Inline markup can split a single word. Separate blocks on both sides.
+        words.push(" ");
+        stack.push(space);
       }
       if (node.childNodes) {
         for (let i = node.childNodes.length - 1; i >= 0; i--) stack.push(node.childNodes[i]);

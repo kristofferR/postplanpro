@@ -102,7 +102,9 @@ Clients that change existing HTML must supply the base version. Upgrade older cl
 
 A JSON receipt includes the live URL, version URL, ID, visibility, operation ID, and content hash. Use the live URL to follow changes. Cite the version URL to record a decision. On failure, check the exit status and JSON `code`, `stage`, `error`, and `retryable` fields.
 
-- **Lost response.** Repeat the same upload command. The CLI saves a pending ID before transmission, including for `--new`. The server returns the original version on a retry. To retry across machines, choose a unique `--operation-id` of 16 to 128 letters, digits, underscores or hyphens. Use an explicit target (`--new`, `--draft`, or `--slug`). Reuse the same ID, file contents, target, base version, description, and audience.
+- **Lost response.** Repeat the same command with the same file contents. The CLI remembers the pending operation ID, draft and base version, even if another upload changes the file's binding. If the server was rolled back, retry once it supports v2 again. Recovery keeps a newer base version and protects a recovered private file from being bound to a public draft.
+- **Visibility conflict.** When the upload already committed but the current audience conflicts with the request, the server returns HTTP 409. The CLI's JSON includes the original receipt in `committed` and the draft's current audience in `currentVisibility`. Retrying keeps the same operation ID. Check the draft before intentionally publishing another copy.
+- **Cross-machine retries.** Choose a unique `--operation-id` of 16 to 128 letters, digits, underscores or hyphens. Use an explicit target (`--new`, `--draft`, or `--slug`). Reuse the same ID, file contents, target, base version, description, and audience.
 - **Repository.** The CLI reads the file's Git remote. For a new scratch file outside Git, it can use the calling directory's remote. Use `--repo owner/name` to choose a GitHub repository explicitly. Later edits from other checkouts keep the saved tag.
 - **Project.** Use `--project` or `POSTPLAN_PROJECT` to group drafts under a custom label and `--description` for context. The CLI can capture the originating T3 Code thread automatically or from `--thread` or `POSTPLAN_THREAD`. Only the owner sees the thread link.
 - **Agent.** Add `--harness "Claude Code" --model "Claude Opus 5.5"` to an upload, or set `POSTPLAN_HARNESS` and `POSTPLAN_MODEL`. Either tag can be omitted. Use the verified names of the tools that wrote this version. These self-reported tags appear only to the owner, including in search, version history and JSON receipts. Uploading identical content keeps the original author tags. A new version starts with no tags unless you supply them.
@@ -226,7 +228,7 @@ Pages of a multi-page draft are served below the draft root, by file name or cle
 
 ## Verification
 
-Run `bun run test` for the Node test suite. The route tests mock database queries. To test share access across a server rollback in an isolated PGlite database, run `bun install --cwd scripts` and `node --test scripts/privacy.test.mjs`.
+Run `bun run test` for the Node test suite. The route tests mock database queries. To test receipt recovery and share access across a server rollback in an isolated PGlite database, run `bun install --cwd scripts` and `node --test scripts/privacy.test.mjs`.
 
 For a manual end-to-end check, start the [local dev server](#local-dev) with no production environment variables set. In another shell, upload a draft and search for a word in it.
 

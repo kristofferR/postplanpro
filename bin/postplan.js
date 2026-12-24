@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
 import { formatBytes, formatIssue, validateUpload } from "../src/html-policy.js";
@@ -134,15 +135,14 @@ program
     const source = readUploadSource(target);
     if (options.private && options.public) throw new CliError("Choose either --private or --public.");
     const mapping = findDraftMapping(apiUrl, source.resolved);
-    const mappedDraftId = options.new || options.draft || options.slug !== undefined ? null : mapping?.draftId || null;
-    const draftId = options.draft || mappedDraftId;
+    const targetId = options.draft || (options.new || options.slug !== undefined ? null : mapping?.draftId || null);
     if (options.operationId && !options.new && !options.draft && !options.slug) {
       throw new CliError("With --operation-id, specify --new, --draft, or --slug so retries name the same destination.");
     }
-    const sameTarget = !options.new && mapping && (draftId ? draftId === mapping.draftId : options.slug?.toLowerCase() === mapping.slug);
-    const expectedVersion = options.ifVersion !== undefined ? parseVersion(options.ifVersion)
+    const sameTarget = !options.new && mapping && (targetId ? targetId === mapping.draftId : options.slug?.toLowerCase() === mapping.slug);
+    const baseVersion = options.ifVersion !== undefined ? parseVersion(options.ifVersion)
       : sameTarget ? mapping.latestVersionNumber : undefined;
-    if (expectedVersion && !draftId && !options.slug) throw new CliError("--if-version needs an existing draft.");
+    if (baseVersion && !targetId && !options.slug) throw new CliError("--if-version needs an existing draft.");
     const gitMetadata = collectGitMetadata(source.dir);
     const project = options.project || (options.repo === undefined ? process.env.POSTPLAN_PROJECT : undefined);
     if (options.repo !== undefined) {
@@ -155,7 +155,7 @@ program
         Object.assign(gitMetadata, { gitBranch: null, gitCommitSha: null, gitCommitSubject: null, gitDirty: null });
       }
       Object.assign(gitMetadata, { repoOrg: parts[0], repoName: parts[1], repoHost: "github.com", repoExplicit: true });
-    } else if (!gitMetadata.repoName && gitMetadata.gitDirty === null && !project && !draftId) {
+    } else if (!gitMetadata.repoName && gitMetadata.gitDirty === null && !project && !targetId) {
       // A scratch file can belong to the calling repo. Do not claim that its
       // contents came from the checkout's branch or commit.
       const remote = parseRemote(git(["config", "--local", "--get", "remote.origin.url"], process.cwd()));
@@ -164,8 +164,8 @@ program
     const payload = {
       ...source.body,
       filename: source.filename,
-      draftId,
-      expectedVersion,
+      draftId: targetId,
+      expectedVersion: baseVersion,
       visibility: options.private ? "private" : options.public ? "public" : undefined,
       slug: options.slug,
       description: options.description,
@@ -181,14 +181,14 @@ program
       }
     };
 
-    // Only the immutable ID guarantees an in-place edit. Slugs can be reassigned.
-    const copyFrom = !payload.visibility && mapping && mapping.draftId !== draftId ? mapping.draftId : undefined;
-    const pending = pendingUpload(apiUrl, apiKey, source.resolved, payload, options, copyFrom);
+    const binding = { draftId: mapping?.draftId, latestVersionNumber: mapping?.latestVersionNumber };
+    const pending = pendingUpload(apiUrl, apiKey, source.resolved, payload, options, binding);
     payload.operationId = pending.id;
-    const visibility = payload.visibility;
+    const { draftId, expectedVersion, visibility } = payload;
+    const original = pending.binding ?? binding;
     // Another upload can rebind the path while a receipt is missing. Keep the
     // original operation ID and respect the privacy of both drafts on retry.
-    const sources = visibility ? [] : [...new Set([pending.copyFrom, copyFrom].filter(Boolean))];
+    const sources = visibility ? [] : [...new Set([original.draftId, binding.draftId].filter(id => id && id !== draftId))];
     if (sources.length) {
       payload.visibility = "inherit";
       payload.copyFrom = sources;
@@ -204,14 +204,14 @@ program
     });
 
     if (!ok) {
-      const staleMapping = status === 404 && mappedDraftId;
-      const hint = staleMapping
+      const missingDraft = status === 404 && body.code === "not_found";
+      const missingEndpoint = status === 404 && !missingDraft;
+      const hint = missingDraft && draftId && !options.draft
         ? "\nThe saved draft for this path belongs to another account or was deleted. Re-run with --new to publish a new draft."
-        : "";
-      // Dropping a previous source can silently make a later retry public.
-      const keepSource = body.code === "source_unavailable" || (pending.copyFrom && pending.copyFrom !== copyFrom)
-        || (pending.legacy && visibility === "private");
-      if (!keepSource && status >= 400 && status < 500 && status !== 408 && status !== 429) pending.finish();
+        : missingEndpoint ? "\nRetry this command when the server supports v2 uploads." : "";
+      // A refusal during recovery cannot tell us that the first attempt failed.
+      if (!pending.recovered && !missingEndpoint && !body.committed && body.code !== "source_unavailable" &&
+          status >= 400 && status < 500 && status !== 408 && status !== 429) pending.finish();
       const error = apiError(status, body, `Upload rejected (HTTP ${status}): ${serverErrorMessage(body)}${hint}`);
       if (body.code === "version_conflict" && isDraftId(body.draftId) && expectedVersion &&
           Number.isSafeInteger(body.currentVersion) && body.currentVersion > expectedVersion) {
@@ -266,14 +266,14 @@ program
     }
 
     try {
-      saveDraftMapping(apiUrl, source.resolved, {
+      await saveDraftMapping(apiUrl, source.resolved, {
         draftId: receipt.draftId,
         slug: receipt.slug,
         publicUrl: receipt.url,
         rawUrl: receipt.rawUrl,
         latestVersionNumber: receipt.versionNumber,
         visibility: receipt.visibility
-      });
+      }, original);
     } catch (error) {
       console.error(`Warning: published, but could not save the local draft mapping: ${error.message}`);
     }
@@ -470,7 +470,7 @@ program
     // Lets a plain `postplan upload <path>` update the draft too.
     if (body.owned) {
       try {
-        saveDraftMapping(apiUrl, target, {
+        await saveDraftMapping(apiUrl, target, {
           draftId: body.draftId,
           slug: body.slug,
           latestVersionNumber: body.versionNumber,
@@ -620,6 +620,7 @@ function apiError(status, body, message) {
   return Object.assign(new CliError(message || body.error || `HTTP ${status}`), {
     code: body.code || errorCode(status),
     report: { status, errors: body.errors || [], issues: body.issues || [],
+      committed: body.committed, currentVisibility: body.currentVisibility,
       currentVersion: body.currentVersion, expectedVersion: body.expectedVersion, draftId: body.draftId, changesUrl: body.changesUrl }
   });
 }
@@ -654,20 +655,24 @@ function currentThread() {
 
 // Publish a complete pending record atomically. Lost responses (including --new)
 // reuse the key, while the next deliberate create after a receipt gets a new key.
-function pendingUpload(apiUrl, apiKey, file, payload, options, copyFrom) {
+function pendingUpload(apiUrl, apiKey, file, payload, options, binding) {
   if (options.operationId) return { id: options.operationId, finish() {} };
-  const keyFor = visibility => sha256(JSON.stringify([apiUrl, sha256(apiKey), file, options.new, options.project, options.thread,
+  const keyFor = (visibility, target = payload) => sha256(JSON.stringify([apiUrl, sha256(apiKey), file, options.new, options.project, options.thread,
     ...(options.repo || options.harness || options.model ? [options.repo, options.harness, options.model] : []),
-    { ...payload, visibility, metadata: undefined }]));
+    { ...payload, draftId: target.draftId, expectedVersion: target.expectedVersion, visibility, metadata: undefined }]));
   const directory = path.join(POSTPLAN_DIR, "pending");
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const key = keyFor(payload.visibility);
+  // Identify the command before applying defaults from a mutable path binding.
+  const key = keyFor(payload.visibility, {
+    draftId: options.draft || null,
+    expectedVersion: options.ifVersion === undefined ? undefined : payload.expectedVersion
+  });
   const record = path.join(directory, key + ".pending");
   // The old CLI included automatic privacy in the key. The path's current
   // binding cannot tell us which key it used before a lost response.
-  const legacy = legacyUpload(key);
-  const privateCopy = !payload.visibility && fs.readdirSync(directory).some(name => /^[a-f0-9]{64}$/.test(name))
-    && legacyUpload(keyFor("private"));
+  const hasLegacy = fs.readdirSync(directory).some(name => /^[a-f0-9]{64}$/.test(name));
+  const legacy = hasLegacy && legacyUpload(keyFor(payload.visibility));
+  const privateCopy = hasLegacy && !payload.visibility && legacyUpload(keyFor("private"));
   const saved = privateCopy || legacy;
   if (saved) {
     if (!payload.visibility && ((privateCopy && legacy) || fs.existsSync(record))) {
@@ -679,36 +684,22 @@ function pendingUpload(apiUrl, apiKey, file, payload, options, copyFrom) {
     return saved;
   }
   const candidate = randomUUID();
-  const temporary = record + "." + candidate;
-  fs.mkdirSync(temporary, { mode: 0o700 });
-  try {
-    fs.writeFileSync(path.join(temporary, candidate), JSON.stringify({ metadata: payload.metadata, copyFrom }), { mode: 0o600 });
-    // Rename publishes a complete directory and cannot replace a nonempty one.
-    // Cleanup only unlinks its own ID, even if another upload has taken the key.
-    for (;;) {
-      try {
-        fs.renameSync(temporary, record);
-        return operation(candidate);
-      } catch (error) {
-        // Windows can report a destination directory as a permission error.
-        const occupied = process.platform === "win32" && ["EPERM", "EACCES"].includes(error.code) && fs.existsSync(record);
-        if (!occupied && !["ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+  const { metadata, draftId, expectedVersion } = payload;
+  const contents = JSON.stringify({ metadata, draftId, expectedVersion, binding });
+  for (;;) {
+    const id = claimRecord(record, candidate, contents);
+    if (id === candidate) return operation(id);
+    try {
+      const pending = JSON.parse(fs.readFileSync(path.join(record, id), "utf8"));
+      payload.metadata = pending.metadata;
+      if (Object.hasOwn(pending, "draftId")) {
+        payload.draftId = pending.draftId;
+        payload.expectedVersion = pending.expectedVersion;
       }
-      try {
-        const [id] = fs.readdirSync(record);
-        if (!id) {
-          removeEmptyRecord();
-          continue;
-        }
-        const pending = JSON.parse(fs.readFileSync(path.join(record, id), "utf8"));
-        payload.metadata = pending.metadata;
-        return operation(id, pending.copyFrom);
-      } catch (error) {
-        if (error.code !== "ENOENT") throw error;
-      }
+      return operation(id, pending);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
     }
-  } finally {
-    fs.rmSync(temporary, { recursive: true, force: true });
   }
 
   function legacyUpload(legacyKey) {
@@ -722,24 +713,55 @@ function pendingUpload(apiUrl, apiKey, file, payload, options, copyFrom) {
     // A delayed finish must never delete a replacement at the same path.
     const completed = path.join(directory, sha256(saved.id) + ".done");
     if (fs.existsSync(completed)) return null;
-    return { id: saved.id, metadata: saved.metadata, legacy: true,
+    return { id: saved.id, metadata: saved.metadata, recovered: true,
       finish() { fs.writeFileSync(completed, "", { mode: 0o600 }); }
     };
   }
 
-  function operation(id, copyFrom) {
-    return { id, copyFrom, finish() {
-      fs.rmSync(path.join(record, id), { force: true });
-      removeEmptyRecord();
-    }};
+  function operation(id, pending) {
+    const previous = pending?.binding ?? (pending?.copyFrom ? { draftId: pending.copyFrom } : undefined);
+    return {
+      id, recovered: Boolean(pending), binding: previous,
+      finish() { releaseRecord(record, id); }
+    };
   }
+}
 
-  function removeEmptyRecord() {
-    try {
-      fs.rmdirSync(record);
-    } catch (error) {
-      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+// Rename publishes a complete directory and cannot replace a nonempty one.
+// Return the winning ID so delayed cleanup can only unlink its own generation.
+function claimRecord(record, candidate, contents) {
+  const temporary = record + "." + candidate;
+  fs.mkdirSync(temporary, { mode: 0o700 });
+  try {
+    fs.writeFileSync(path.join(temporary, candidate), contents, { mode: 0o600 });
+    for (;;) {
+      try {
+        fs.renameSync(temporary, record);
+        return candidate;
+      } catch (error) {
+        // Windows can report a destination directory as a permission error.
+        const occupied = process.platform === "win32" && ["EPERM", "EACCES"].includes(error.code) && fs.existsSync(record);
+        if (!occupied && !["ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+      }
+      try {
+        const [id] = fs.readdirSync(record);
+        if (id) return id;
+        releaseRecord(record);
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
     }
+  } finally {
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }
+}
+
+function releaseRecord(record, id) {
+  if (id) fs.rmSync(path.join(record, id), { force: true });
+  try {
+    fs.rmdirSync(record);
+  } catch (error) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
   }
 }
 
@@ -846,13 +868,43 @@ function findDraftMapping(apiUrl, file) {
   return legacy && (!legacy.apiUrl || legacy.apiUrl === apiUrl) ? legacy : null;
 }
 
-function saveDraftMapping(apiUrl, file, entry) {
-  writeJson(draftBindingPath(apiUrl, file), {
-    ...entry,
-    apiUrl,
-    file,
-    updatedAt: new Date().toISOString()
-  });
+async function saveDraftMapping(apiUrl, file, entry, original) {
+  // Serialize only the local read/check/write. Receipts may arrive together
+  // even when the server committed their versions in order.
+  fs.mkdirSync(DRAFT_BINDINGS_DIR, { recursive: true, mode: 0o700 });
+  const binding = draftBindingPath(apiUrl, file);
+  const lock = binding + ".lock";
+  const token = process.pid + "-" + randomUUID();
+  const deadline = Date.now() + 2000;
+  for (;;) {
+    const owner = claimRecord(lock, token, "");
+    if (owner === token) break;
+    try {
+      process.kill(Number(owner.split("-")[0]), 0);
+    } catch (error) {
+      // Reclaim only a dead process's marker, never a replacement lock.
+      if (error.code !== "ESRCH") throw error;
+      releaseRecord(lock, owner);
+      continue;
+    }
+    if (Date.now() >= deadline) throw new CliError(`Draft mapping is busy: ${binding}`);
+    await delay(10);
+  }
+  try {
+    if (original) {
+      const current = findDraftMapping(apiUrl, file);
+      const sameDraft = current?.draftId === entry.draftId;
+      if (sameDraft && entry.latestVersionNumber < current.latestVersionNumber) return;
+      const unchanged = current?.draftId === original.draftId && current?.latestVersionNumber === original.latestVersionNumber;
+      const advances = sameDraft && entry.latestVersionNumber > current.latestVersionNumber;
+      // Never leave a recovered private file bound to a public draft.
+      const protectPrivate = entry.visibility === "private" && current?.visibility !== "private";
+      if (!unchanged && !advances && !protectPrivate) return;
+    }
+    writeJson(binding, { ...entry, apiUrl, file, updatedAt: new Date().toISOString() });
+  } finally {
+    releaseRecord(lock, token);
+  }
 }
 
 // Reads a JSON state file, or null when it does not exist. A corrupt file is
