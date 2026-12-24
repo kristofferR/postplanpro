@@ -24,7 +24,7 @@ async function startCli(t, respond) {
     for await (const chunk of req) body += chunk;
     const upload = JSON.parse(body);
     uploads.push(upload);
-    respond(upload, res, uploads.length);
+    respond(upload, res, uploads.length, req.url);
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -84,7 +84,8 @@ test("an explicit operation replay cannot replace a newer private binding with a
   const args = ["Original", "--new", "--public", "--operation-id", "explicit-operation-id"];
   await publish(...args);
   await publish("Private", "--new", "--private");
-  await publish(...args);
+  const replay = await publish(...args);
+  assert.match(JSON.parse(replay.stdout).warnings.join(" "), /--draft/);
   await publish("Edit");
   assert.equal(uploads[3].draftId, privateId);
 });
@@ -147,6 +148,34 @@ test("a lost public reply can be recovered explicitly after an audience block", 
   assert.equal(uploads[4].draftId, recovered);
 });
 
+test("an explicit public replay clears only the block it observed, even for a repeated operation ID", async t => {
+  const received = new EventEmitter();
+  const { uploads, publish } = await startCli(t, (upload, res, count) => {
+    if (upload.operationId === "deleted-operation-id") return res.writeHead(409).end(JSON.stringify({ code: "target_unavailable" }));
+    const reply = () => res.end(JSON.stringify({ ok: true, draftId: "a".repeat(26), versionNumber: 1,
+      visibility: "public", replayed: count > 1 && upload.operationId === "original-operation", publicUrl: "https://plans.example/d/test" }));
+    if (count === 3) received.emit("upload", reply);
+    else reply();
+  });
+  const args = ["Public", "--new", "--public", "--operation-id", "original-operation"];
+  const block = () => assert.rejects(publish("Unavailable", "--new", "--public", "--operation-id", "deleted-operation-id"),
+    e => JSON.parse(e.stdout).code === "target_unavailable");
+  await publish(...args);
+  await block();
+  const delayed = publish(...args);
+  const [reply] = await once(received, "upload");
+  await publish(...args);
+  await block();
+  reply();
+  const stale = await delayed;
+  await assert.rejects(publish("Edit"), e => JSON.parse(e.stdout).code === "audience_required");
+  assert.match(JSON.parse(stale.stdout).warnings.join(" "), /audience/);
+  const replay = await publish(...args);
+  assert.deepEqual(JSON.parse(replay.stdout).warnings, []);
+  await publish("Edit");
+  assert.equal(uploads.at(-1).draftId, "a".repeat(26));
+});
+
 test("a public reply already in flight cannot clear a newer audience block", async t => {
   const received = new EventEmitter();
   const { uploads, publish } = await startCli(t, (upload, res, count) => {
@@ -159,12 +188,85 @@ test("a public reply already in flight cannot clear a newer audience block", asy
   await publish("Original");
   const delayed = publish("Public", "--new", "--public");
   const [reply] = await once(received, "upload");
-  await assert.rejects(publish("Unavailable", "--new", "--operation-id", "deleted-operation-id"),
+  await assert.rejects(publish("Unavailable", "--new", "--public", "--operation-id", "deleted-operation-id"),
     e => JSON.parse(e.stdout).code === "target_unavailable");
   reply();
-  await delayed;
+  assert.match(JSON.parse((await delayed).stdout).warnings.join(" "), /audience/);
   await assert.rejects(publish("Edit"), e => JSON.parse(e.stdout).code === "audience_required");
   assert.equal(uploads.length, 3);
+});
+
+test("an ordinary edit cannot post to a public draft during a private upload", async t => {
+  const received = new EventEmitter();
+  const { uploads, publish } = await startCli(t, (upload, res, count) => {
+    const reply = () => res.end(JSON.stringify({ ok: true, draftId: count === 1 ? "a".repeat(26) : "p".repeat(26),
+      visibility: count === 1 ? "public" : "private", versionNumber: 1, publicUrl: "https://plans.example/d/test" }));
+    if (count === 2) received.emit("upload", reply);
+    else reply();
+  });
+  await publish("Public");
+  const copy = publish("Private", "--new", "--private");
+  const [reply] = await once(received, "upload");
+  try {
+    await assert.rejects(publish("Edit"), e => JSON.parse(e.stdout).code === "upload_in_progress");
+    assert.equal(uploads.length, 2);
+  } finally {
+    reply();
+    await copy;
+  }
+  await publish("Edit");
+  assert.equal(uploads.at(-1).draftId, "p".repeat(26));
+});
+
+test("replaying an already saved private binding clears only that operation's checkpoint", async t => {
+  const { home, uploads, publish } = await startCli(t, (upload, res, count) => {
+    if (count === 1) return res.destroy();
+    res.end(JSON.stringify({ ok: true, draftId: "p".repeat(26), versionNumber: 1, visibility: "private",
+      replayed: count > 1, publicUrl: "https://plans.example/d/test" }));
+  });
+  const args = ["Private", "--new", "--private", "--operation-id", "private-operation"];
+  await assert.rejects(publish(...args));
+  const pending = join(home, ".postplan", "pending");
+  const [marker] = readdirSync(pending);
+  await publish(...args);
+  // Simulate exit just after writing the binding, with another receipt also outstanding.
+  const unrelated = marker.replace(/[^.]+$/, "another");
+  writeFileSync(join(pending, marker), "");
+  writeFileSync(join(pending, unrelated), "");
+  const replay = await publish(...args);
+  assert.deepEqual(JSON.parse(replay.stdout).warnings, []);
+  assert.deepEqual(readdirSync(pending), [unrelated]);
+  unlinkSync(join(pending, unrelated));
+  await publish("Edit");
+  assert.equal(uploads.at(-1).draftId, "p".repeat(26));
+});
+
+test("two lost inherited copies can recover their receipts independently", async t => {
+  const paths = [];
+  const { home, uploads, publish } = await startCli(t, (upload, res, count, url) => {
+    paths.push(url);
+    if (count === 2 || count === 3) return res.destroy();
+    res.end(JSON.stringify({ ok: true, draftId: String(count).repeat(26), versionNumber: 1, visibility: "private",
+      replayed: count > 3, publicUrl: "https://plans.example/d/test" }));
+  });
+  await publish("Base", "--private");
+  const pending = join(home, ".postplan", "pending");
+  await assert.rejects(publish("A", "--new"));
+  // Older CLI versions allowed both requests to run before either connection dropped.
+  const first = readdirSync(pending).find(name => name.includes(".saving."));
+  unlinkSync(join(pending, first));
+  await assert.rejects(publish("B", "--new"));
+  writeFileSync(join(pending, first), "");
+  await publish("A", "--new");
+  assert.equal(paths[3], "/api/v2/uploads/replay");
+  assert.equal(uploads[3].operationId, uploads[1].operationId);
+  await assert.rejects(publish("Edit"), e => JSON.parse(e.stdout).code === "audience_required");
+  const second = await publish("B", "--new");
+  assert.equal(uploads[4].operationId, uploads[2].operationId);
+  assert.match(JSON.parse(second.stdout).warnings.join(" "), /--draft/);
+  assert.deepEqual(readdirSync(pending), []);
+  await publish("Edit");
+  assert.equal(uploads.at(-1).draftId, "4".repeat(26));
 });
 
 test("a failed local save keeps the committed receipt and blocks accidental public uploads", async t => {
@@ -240,19 +342,23 @@ test("overlapping edits advance the same draft to the newest acknowledged versio
   const draftId = "a".repeat(26);
   const received = new EventEmitter();
   const { uploads, publish } = await startCli(t, (upload, res, versionNumber) => {
-    const reply = () => res.end(JSON.stringify({ ok: true, draftId, versionNumber, publicUrl: "https://plans.example/d/test" }));
+    const reply = () => res.end(JSON.stringify({ ok: true, draftId, versionNumber, visibility: "private", publicUrl: "https://plans.example/d/test" }));
     if (versionNumber === 2 || versionNumber === 3) received.emit("upload", reply);
     else reply();
   });
-  await publish("One");
+  await publish("One", "--private");
   // Both commands read the v1 binding before either receipt arrives.
-  const second = publish("Two");
+  const second = publish("Two", "--private");
   const [replySecond] = await once(received, "upload");
   const third = publish("Three", "--draft", draftId, "--if-version", "2");
-  const [replyThird] = await once(received, "upload");
-  replySecond();
-  replyThird();
-  await Promise.all([second, third]);
+  try {
+    const [replyThird] = await Promise.race([once(received, "upload"), third]);
+    replyThird();
+  } finally {
+    replySecond();
+    await second;
+  }
+  await third;
   await publish("Four");
   assert.equal(uploads.at(-1).expectedVersion, 3);
 });

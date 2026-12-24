@@ -14,7 +14,7 @@ Object.assign(process.env, {
   AWS_ENDPOINT_URL: "http://127.0.0.1:1",
   AWS_S3_BUCKET_NAME: "test", AWS_ACCESS_KEY_ID: "test", AWS_SECRET_ACCESS_KEY: "test"
 });
-const { initDb, pool, ensureBootstrapApiKey } = await import("../src/db.js");
+const { initDb, pool, ensureBootstrapApiKey, withTransaction } = await import("../src/db.js");
 after(async () => {
   await pool.end();
   await socket.stop();
@@ -60,9 +60,20 @@ test("an owner disable during rollback permanently closes existing shares", asyn
   await restrictDraft("owner", "draft", "private");
   assert.ok(await resolveShare(token));
 
+  // The old publisher appends the version and selects it in one transaction.
+  const legacyUpload = () => withTransaction(async client => {
+    await client.query(`INSERT INTO draft_versions
+      (id, draft_id, version_number, object_key, content_hash, file_size, created_by_api_key_id)
+      VALUES ('unchecked', 'draft', 2, 'other', 'hash2', 1, 'key')`);
+    await client.query("UPDATE drafts SET current_version_id = 'unchecked' WHERE id = 'draft'");
+  });
+  await assert.rejects(legacyUpload(), { code: "42501" });
+
   // The 0.0.5 server knows only the timestamp and reason.
   await pool.query(`UPDATE drafts SET disabled_at = now(), disabled_reason = 'Disabled by owner.', updated_at = now()
     WHERE id = 'draft' AND account_id = 'owner' AND deleted_at IS NULL`);
+  await assert.rejects(legacyUpload(), { code: "42501" });
+  assert.equal((await pool.query("SELECT id FROM draft_versions WHERE draft_id = 'draft'")).rowCount, 1);
   await initDb();
   assert.equal(await resolveShare(token), undefined);
   await assert.rejects(restrictDraft("owner", "draft", "private"), { statusCode: 404 });
@@ -75,8 +86,8 @@ test("receipt recovery checks inherited privacy and reports a committed upload s
   const server = createApp().listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => server.close());
-  async function upload(operationId, fields, status = 201) {
-    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/v2/uploads`, {
+  async function upload(operationId, fields, status = 201, suffix = "") {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/v2/uploads${suffix}`, {
       method: "POST",
       headers: { Authorization: "Bearer test-key", "Content-Type": "application/json" },
       body: JSON.stringify({ operationId, html: "<!doctype html><title>Plan</title>", ...fields })
@@ -85,10 +96,17 @@ test("receipt recovery checks inherited privacy and reports a committed upload s
     assert.equal(res.status, status, body.error);
     return body;
   }
+  const absent = await upload("implicit-upload-id", {}, 409, "/replay");
+  assert.equal(absent.code, "audience_required");
+  assert.equal(writes.mock.callCount(), 0);
   const first = await upload("implicit-upload-id", {});
   assert.equal(first.replayed, false);
-  assert.equal((await upload(first.operationId, {})).replayed, true);
+  assert.equal((await upload(first.operationId, {}, 201, "/replay")).replayed, true);
   const other = await upload("private-upload-id", { visibility: "private" });
+  const edit = await upload("private-update-id", {
+    draftId: other.draftId, expectedVersion: 1, html: "<!doctype html><title>Edited</title>"
+  }, 200);
+  assert.equal(edit.versionNumber, 2);
   const conflict = await upload(first.operationId, { visibility: "inherit", copyFrom: [other.draftId] }, 409);
   assert.equal(conflict.code, "visibility_conflict");
   assert.equal(conflict.committed.draftId, first.draftId);
@@ -123,5 +141,5 @@ test("receipt recovery checks inherited privacy and reports a committed upload s
   assert.equal(changed.committed.versionId, explicit.versionId);
   assert.equal(changed.committed.visibility, "public");
   assert.equal(changed.currentVisibility, "private");
-  assert.equal(writes.mock.callCount(), 3);
+  assert.equal(writes.mock.callCount(), 4);
 });

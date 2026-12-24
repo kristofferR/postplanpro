@@ -180,6 +180,23 @@ export async function initDb() {
       BEFORE UPDATE OF disabled_at ON drafts FOR EACH ROW
       WHEN (OLD.is_private AND NEW.disabled_at IS NOT NULL AND NEW.disabled_at IS DISTINCT FROM OLD.disabled_at)
       EXECUTE FUNCTION preserve_draft_disable();
+    -- Every legacy upload selects its version in the same transaction as
+    -- the insert. Only a server that checked the private draft's base version
+    -- sets this transaction-local ID. Disabled drafts always reject uploads.
+    CREATE OR REPLACE FUNCTION guard_draft_upload() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF OLD.access_disabled OR NOT OLD.is_private
+        OR current_setting('postplan.private_draft', true) IS DISTINCT FROM OLD.id THEN
+        RAISE EXCEPTION 'Upload to protected draft refused' USING ERRCODE = '42501';
+      END IF;
+      RETURN NEW;
+    END;
+    $$;
+    DROP TRIGGER IF EXISTS guard_draft_upload ON drafts;
+    CREATE TRIGGER guard_draft_upload
+      BEFORE UPDATE OF current_version_id ON drafts FOR EACH ROW
+      WHEN (OLD.is_private OR OLD.access_disabled OR OLD.disabled_at IS NOT NULL)
+      EXECUTE FUNCTION guard_draft_upload();
     ALTER TABLE drafts ADD COLUMN IF NOT EXISTS project TEXT;
     ALTER TABLE drafts ADD COLUMN IF NOT EXISTS source_thread TEXT;
     ALTER TABLE draft_versions ADD COLUMN IF NOT EXISTS title TEXT;

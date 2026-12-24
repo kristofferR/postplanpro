@@ -78,7 +78,7 @@ export function createApp() {
   // after auth, with a limit sized to the caller's HTML budget, so requests
   // without a key are rejected before their body is read.
   app.post(
-    ["/api/uploads", "/api/v2/uploads"],
+    ["/api/uploads", "/api/v2/uploads", "/api/v2/uploads/replay"],
     uploadIpRateLimit,
     requireUploadAuth,
     uploadKeyRateLimit,
@@ -420,7 +420,9 @@ async function comparisonReceipt(req, res, id, accountId) {
 async function handleUpload(req, res, next) {
   try {
     const { filename, metadata = {}, draftId, description, operationId, expectedVersion, copyFrom } = req.body || {};
-    const modern = req.path.toLowerCase().replace(/\/$/, "") === "/api/v2/uploads";
+    const endpoint = req.path.toLowerCase().replace(/\/$/, "");
+    const replayOnly = endpoint === "/api/v2/uploads/replay";
+    const modern = replayOnly || endpoint === "/api/v2/uploads";
     if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) throw httpError(400, "Invalid metadata.");
     if (operationId !== undefined && (typeof operationId !== "string" || !/^[a-zA-Z0-9_-]{16,128}$/.test(operationId))) {
       throw httpError(400, "Invalid operation ID.");
@@ -488,7 +490,7 @@ async function handleUpload(req, res, next) {
 
     const result = await withTransaction(async (client) => {
       // Serialize identical operations before resolving a slug or creating any objects.
-      const fingerprint = sha256(JSON.stringify([req.path, draftId, slug, expectedVersion,
+      const fingerprint = sha256(JSON.stringify([replayOnly ? "/api/v2/uploads" : req.path, draftId, slug, expectedVersion,
         visibility, validation.contentHash, cleanDescription,
         ...(metadata.repoExplicit === true ? [metadata.repoOrg, metadata.repoName, metadata.repoHost] : []),
         ...(metadata.harness || metadata.model ? [metadata.harness, metadata.model] : [])]));
@@ -504,6 +506,12 @@ async function handleUpload(req, res, next) {
           if (rows[0].fingerprint !== fingerprint) throw httpError(409, "Operation ID was used for a different upload.", { code: "operation_conflict" });
           saved = rows[0].receipt;
         }
+      }
+      // This separate endpoint must never start a write, even on older servers
+      // that would ignore an unfamiliar option in the upload body.
+      if (replayOnly && !saved) {
+        throw httpError(409, "No matching receipt. Recover the other upload or choose --private or --public explicitly.",
+          { code: "audience_required" });
       }
       // Replay by immutable ID even if the slug moved. Check the current
       // audience of every source under the same locks as a fresh upload.
@@ -579,6 +587,7 @@ async function handleUpload(req, res, next) {
           { code: "version_conflict", changesUrl, currentVersion: versionNumberNow || null, draftId: existingDraft?.id, expectedVersion: expectedVersion ?? null });
       }
       const draft = existingDraft || { id: newDraftId(), is_private: isPrivate };
+      if (isPrivate) await client.query("SELECT set_config('postplan.private_draft', $1, true)", [draft.id]);
       const title = validation.title || existingDraft?.title || filename || "Untitled Draft";
       let versionId = currentVersion?.id;
       let versionNumber = Number(currentVersion?.version_number);
