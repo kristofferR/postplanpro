@@ -5,14 +5,18 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
 import { formatBytes, formatIssue, validateUpload } from "../src/html-policy.js";
+import { isDraftId } from "../src/ids.js";
 import { validRepo } from "../src/repo.js";
 
 // Single source of truth for the version: package.json. CI bumps it on every
 // merge to main, so a hardcoded copy here would immediately drift.
 const { version: VERSION } = createRequire(import.meta.url)("../package.json");
 const DEFAULT_API_URL = "https://postplan.dev";
+// The stock CLI rejects this fork's long IDs, even after a successful write.
+const cliCommand = `node ${shellQuote(fileURLToPath(import.meta.url))}`;
 const POSTPLAN_DIR = path.join(os.homedir(), ".postplan");
 const CONFIG_PATH = path.join(POSTPLAN_DIR, "config.json");
 const CREDENTIALS_PATH = path.join(POSTPLAN_DIR, "credentials.json");
@@ -197,14 +201,14 @@ program
         : "";
       if (status >= 400 && status < 500 && status !== 408 && status !== 429) pending.finish();
       const error = apiError(status, body, `Upload rejected (HTTP ${status}): ${serverErrorMessage(body)}${hint}`);
-      if (body.code === "version_conflict" && /^[a-z0-9]{12}$/.test(body.draftId) && expectedVersion &&
+      if (body.code === "version_conflict" && isDraftId(body.draftId) && expectedVersion &&
           Number.isSafeInteger(body.currentVersion) && body.currentVersion > expectedVersion) {
-        error.report.diffCommand = `postplan diff ${body.draftId} ${expectedVersion} ${body.currentVersion} --json` +
+        error.report.diffCommand = `${cliCommand} diff ${body.draftId} ${expectedVersion} ${body.currentVersion} --json` +
           (apiUrl === DEFAULT_API_URL ? "" : ` --api-url ${shellQuote(apiUrl)}`);
       }
       throw error;
     }
-    if (body?.ok !== true || !/^[a-z0-9]{12}$/.test(body.draftId) || !Number.isSafeInteger(body.versionNumber) || !body.publicUrl ||
+    if (body?.ok !== true || !isDraftId(body.draftId) || !Number.isSafeInteger(body.versionNumber) || !body.publicUrl ||
         (visibility && body.visibility !== visibility)) {
       throw new NetworkError("Missing or inconsistent upload receipt. Retry this command.");
     }
@@ -230,7 +234,7 @@ program
       // The draft ID never moves; a slug can be renamed and reused by
       // another draft, so it would not reliably name this one.
       updateCommand: [
-        "postplan upload",
+        `${cliCommand} upload`,
         shellQuote(source.resolved),
         `--draft ${body.draftId} --if-version ${body.versionNumber}`,
         body.visibility === "private" ? "--private" : null,
@@ -394,7 +398,7 @@ program
       throw apiError(status, body, `Download failed (HTTP ${status}): ${body.error || "unknown error"}`);
     }
     if (version && body.versionNumber !== version) throw new CliError("The server returned a different version. No files written.");
-    if (!/^[a-z0-9]{12}$/.test(body.draftId) || (body.slug && !/^[a-z0-9-]+$/.test(body.slug))) {
+    if (!isDraftId(body.draftId) || (body.slug && !/^[a-z0-9-]+$/.test(body.slug))) {
       throw new CliError("Server returned an invalid draft name.");
     }
 
@@ -431,7 +435,7 @@ program
       path: target,
       pages: body.pages.map((page) => page.path),
       uploadCommand: [
-        "postplan upload",
+        `${cliCommand} upload`,
         shellQuote(path.relative(process.cwd(), target)),
         body.owned ? `--draft ${body.draftId} --if-version ${body.versionNumber}` : "--new",
         body.visibility === "private" ? "--private" : null,

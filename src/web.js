@@ -36,7 +36,7 @@ import {
 // Server-rendered web UI: shoo sign-in, the drafts dashboard, and the /cli/auth
 // key page. Apex-domain only — on draft subdomains these paths fall through to
 // the 404 handler so a draft origin can never serve dashboard UI.
-export function registerWebRoutes(app) {
+export function registerWebRoutes(app, limitReads) {
   const web = [onlyApex, requireConfigured];
   app.get("/assets/geist-latin.woff2", onlyApex, (req, res) => {
     res.setHeader("Cache-Control", "public, max-age=86400");
@@ -52,7 +52,6 @@ export function registerWebRoutes(app) {
   const keyMintRateLimit = createRateLimiter({
     windowMs: Number(process.env.KEY_MINT_RATE_LIMIT_WINDOW_MS || 3_600_000),
     max: Number(process.env.KEY_MINT_RATE_LIMIT_MAX || 10),
-    keyPrefix: "key-mint",
     key: (req) => readSession(req)?.accountId || clientIp(req) || "anonymous"
   });
 
@@ -163,6 +162,8 @@ export function registerWebRoutes(app) {
       ]);
       const model = libraryPage({ session, drafts, results, query, comparisons, params });
       if (query) await loadDashboardSnippets(session.accountId, query, model.range);
+      // Owner forms need a same-origin Origin header and the dashboard's return filters.
+      res.setHeader("Referrer-Policy", "same-origin");
       res.type("html").send(renderDashboard(model));
     } catch (error) {
       next(error);
@@ -179,6 +180,7 @@ export function registerWebRoutes(app) {
         requestBaseUrl: getRequestBaseUrl(req)
       });
       if (!result) return next();
+      res.setHeader("Referrer-Policy", "same-origin");
       res.type("html").send(
         renderDraftDetail({
           session,
@@ -195,7 +197,6 @@ export function registerWebRoutes(app) {
   app.post("/dashboard/drafts/:id/share", ...ownerPost, async (req, res) => {
     const share = await createShare(req.accountId, req.params.id, Number(req.body.version),
       req.body.days ? Number(req.body.days) : null, webOrigin());
-    res.setHeader("Referrer-Policy", "no-referrer");
     res.type("html").send(renderShare(share, req.params.id));
   });
   app.post("/dashboard/drafts/:id/revoke", ...ownerPost, async (req, res) => {
@@ -220,20 +221,22 @@ export function registerWebRoutes(app) {
     });
     res.redirect(303, "/c/" + id);
   });
-  app.get("/c/:id", onlyApex, async (req, res) => {
+  app.get("/c/:id", onlyApex, limitReads(async (req, res) => {
     const session = readSession(req);
     const comparison = await readComparison(req.params.id, session?.accountId, getRequestBaseUrl(req)).catch(error => {
-      if (error.statusCode === 404 && !session) return null;
+      if (error.statusCode === 404) {
+        req.recordReadMiss("comparison", req.params.id);
+        if (!session) return null;
+      }
       throw error;
     });
     if (!comparison) return res.status(404).type("html").send(renderSignIn({ next: req.path }));
     if (comparison.owner && !comparison.isPublic) res.append("Set-Cookie", previewCookie(session.accountId));
-    res.setHeader("Referrer-Policy", "no-referrer");
-    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    if (comparison.owner) res.setHeader("Referrer-Policy", "same-origin");
     res.vary("Cookie");
     res.setHeader("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     res.type("html").send(renderComparison(comparison, session));
-  });
+  }));
   app.post("/c/:id/:action", ...ownerPost, async (req, res) => {
     const { ref, letter, versionId, version } = req.body;
     await changeComparison(req.accountId, req.params.id, req.params.action,
@@ -349,7 +352,7 @@ function requireConfigured(req, res, next) {
   next();
 }
 
-function onlyApex(req, res, next) {
+export function onlyApex(req, res, next) {
   const draftRef = getDraftRefFromHost({
     publicBaseUrl: config.publicBaseUrl,
     host: req.hostname || req.get("host")

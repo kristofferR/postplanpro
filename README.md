@@ -9,6 +9,18 @@ Kris's fork of [Postplan](https://www.npmjs.com/package/postplan) for a self-hos
 - The existing 0.0.5 publisher can still update public drafts by ID on full-access accounts. These legacy writes have no stale-edit protection. Use the bundled CLI for version checks and private drafts.
 - A custom favicon, and the apex `/` redirects to `/dashboard`.
 
+## Link privacy
+
+New draft IDs use 26 random lowercase letters and digits. Existing 12-character IDs, version URLs and custom slugs still work. **Use this fork's CLI** (`node bin/postplan.js` after `bun install`). The stock 0.0.15 CLI rejects longer IDs in upload receipts and downloads.
+
+The CLI keeps a previously private file private even when you create a separate draft from it. Pass `--public` explicitly to publish a public copy.
+
+Anyone who knows a public URL or guesses a custom slug can read the draft and its history. For sensitive content use `--private` and share a single version with `postplan share`. Draft responses request no indexing and suppress the referrer. Keep URLs out of access logs, especially `/s/` tokens.
+
+Reading 16 distinct missing or inaccessible links within a rolling minute triggers a per-IP cooldown. Further reads get HTTP 429 for one minute, then five and finally thirty minutes on repeated bursts. One hour without a miss resets the penalty. Repeating one link, requesting missing assets or looking up an unknown version of an accessible draft does not build up distinct misses. A separate cap of 32 concurrent reads per IP limits bursts before lookups finish. Miss counters are bounded to 4,096 clients per server process and reset on restart.
+
+**Before deploying behind a proxy**, set `POSTPLAN_TRUSTED_PROXIES` to the comma-separated IPs or CIDRs of the actual proxy hops. Verify the edge overwrites incoming forwarded headers and subsequent proxies append their peer to `X-Forwarded-For`. Check that two clients produce different source IPs. By default only the socket address is trusted, so a proxy can put all visitors in the same bucket. Never trust an entire network that also contains clients.
+
 ## Upstream releases
 
 Postplan's source is only published to npm. The `upstream` branch holds each release unmodified, and `main` is upstream plus this fork's commits. The root `package.json` stays identical to upstream so version bumps merge cleanly.
@@ -46,7 +58,7 @@ exec node node_modules/postplan/src/serve-latest.js
 
 If GitHub is unreachable at start, the installed commit keeps serving.
 
-The rest of this README is upstream's.
+The following upstream instructions assume the stock service. For PostplanPro use the bundled CLI and the serving rules above.
 
 # Postplan
 

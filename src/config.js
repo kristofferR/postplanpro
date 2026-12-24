@@ -3,6 +3,7 @@ export const config = {
   databaseUrl: process.env.DATABASE_URL,
   bootstrapApiKey: process.env.POSTPLAN_BOOTSTRAP_API_KEY,
   publicBaseUrl: process.env.POSTPLAN_PUBLIC_BASE_URL,
+  trustedProxies: (process.env.POSTPLAN_TRUSTED_PROXIES || "").split(",").map(ip => ip.trim()).filter(Boolean),
   // HTML budget per upload (all pages combined). Accounts get the large
   // limit through the "large-uploads" flag.
   limits: {

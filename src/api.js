@@ -10,12 +10,12 @@ import {
   publicUploadAuth,
   withTransaction
 } from "./db.js";
-import { newDraftId, newInternalId } from "./ids.js";
+import { isDraftId, newDraftId, newInternalId } from "./ids.js";
 import { validRepo } from "./repo.js";
 import { renderActionError, renderChanges, renderSignIn } from "./render-web.js";
 import { pageChanges } from "./changes.js";
 import { renderNotFound } from "./render.js";
-import { createRateLimiter } from "./rate-limit.js";
+import { createRateLimiter, createReadLimiter } from "./rate-limit.js";
 import { getHtmlObject, putHtmlObject } from "./storage.js";
 import { formatBytes, validateUpload } from "./html-policy.js";
 import { FULL_ACCESS_LIMITS, FULL_ACCESS_SANDBOX, renderViewer } from "./viewer.js";
@@ -25,7 +25,7 @@ import { createShare, draftUrl, httpError, listShares, resolveShare, restrictDra
 import { changeComparison, createComparison, readComparison } from "./comparisons.js";
 import { previewViewer, readSession } from "./web-auth.js";
 import { indexDraft, searchSections } from "./search.js";
-import { registerWebRoutes } from "./web.js";
+import { onlyApex, registerWebRoutes } from "./web.js";
 import {
   getDraftRawUrl,
   getDraftRefFromHost,
@@ -49,17 +49,17 @@ const SANDBOX_LIMITS = [
 
 export function createApp() {
   const app = express();
-  app.set("trust proxy", true);
+  app.set("trust proxy", config.trustedProxies);
+  const limitReads = createReadLimiter();
   const uploadIpRateLimit = createRateLimiter({
     windowMs: Number(process.env.UPLOAD_IP_RATE_LIMIT_WINDOW_MS || 60_000),
     max: Number(process.env.UPLOAD_IP_RATE_LIMIT_MAX || 60),
-    keyPrefix: "upload-ip",
-    key: (req) => clientIp(req) || "anonymous"
+    key: clientIp
   });
   const diffRateLimit = createRateLimiter({
     windowMs: Number(process.env.DIFF_RATE_LIMIT_WINDOW_MS || 60_000),
     max: Number(process.env.DIFF_RATE_LIMIT_MAX || 30),
-    keyPrefix: "diff", key: req => clientIp(req) || "anonymous",
+    key: clientIp,
     onLimit(req, res) {
       const error = "Too many version comparisons. Try again in a minute.";
       if (req.accepts(["html", "json"]) === "json") return res.json({ ok: false, error });
@@ -69,7 +69,6 @@ export function createApp() {
   const uploadKeyRateLimit = createRateLimiter({
     windowMs: Number(process.env.UPLOAD_RATE_LIMIT_WINDOW_MS || 60_000),
     max: Number(process.env.UPLOAD_RATE_LIMIT_MAX || 30),
-    keyPrefix: "upload-key",
     key: (req) => req.auth.id
   });
 
@@ -250,9 +249,9 @@ export function createApp() {
     const id = await createComparison(req.auth.account_id, req.body || {});
     await comparisonReceipt(req, res, id, req.auth.account_id);
   });
-  app.get("/api/comparisons/:id", async (req, res) => {
+  app.get("/api/comparisons/:id", limitReads(async (req, res) => {
     await comparisonReceipt(req, res, req.params.id, (await optionalAuth(req))?.account_id);
-  });
+  }));
   app.post("/api/comparisons/:id/:action", requireAuth, async (req, res) => {
     await changeComparison(req.auth.account_id, req.params.id, req.params.action, req.body);
     await comparisonReceipt(req, res, req.params.id, req.auth.account_id);
@@ -277,14 +276,14 @@ export function createApp() {
   });
 
   // Download one complete version. A share URL never grants API access.
-  app.get("/api/drafts/:ref/source", async (req, res, next) => {
+  app.get("/api/drafts/:ref/source", limitReads(async (req, res, next) => {
     try {
       const auth = await optionalAuth(req);
       const number = req.query.version;
       if (number !== undefined && (typeof number !== "string" || !/^[1-9]\d{0,8}$/.test(number))) {
         throw httpError(400, "Invalid version.");
       }
-      const { draft, version } = await findDraftVersion(req.params.ref.toLowerCase(), Number(number), ownerId(req, auth));
+      const { draft, version } = await findDraftVersion(req, req.params.ref.toLowerCase(), Number(number), ownerId(req, auth));
       if (!draft || !version) {
         return res.status(404).json({ ok: false, error: "Draft not found." });
       }
@@ -306,12 +305,9 @@ export function createApp() {
     } catch (error) {
       next(error);
     }
-  });
+  }));
 
-  app.get("/changes/:ref/:from/:to", (req, res, next) => {
-    if (getDraftRefFromRequest(req)) return next("route");
-    diffRateLimit(req, res, next);
-  }, async (req, res) => {
+  app.get("/changes/:ref/:from/:to", onlyApex, diffRateLimit, limitReads(async (req, res) => {
     const { ref, from, to } = req.params;
     res.vary("Cookie").vary("Authorization").vary("Accept");
     const json = req.accepts(["html", "json"]) === "json";
@@ -324,10 +320,10 @@ export function createApp() {
       return sendNotFound(res);
     }
     if (![from, to].every(n => /^[1-9]\d{0,8}$/.test(n))) return missing();
-    const { draft, version: before } = await findDraftVersion(ref.toLowerCase(), Number(from), viewer);
+    const { draft, version: before } = await findDraftVersion(req, ref.toLowerCase(), Number(from), viewer);
     if (!before) return missing();
     // Resolve the second version by ID, even if the slug changes hands.
-    const { version: after } = await findDraftVersion(draft.id, Number(to), viewer);
+    const { version: after } = await findDraftVersion(req, draft.id, Number(to), viewer);
     if (!after) return missing();
     const changes = before.content_hash === after.content_hash ? [] :
       await pageChanges(await versionFiles(before), await versionFiles(after), viewer === draft.account_id);
@@ -335,17 +331,14 @@ export function createApp() {
       draftId: draft.id, from: Number(from), to: Number(to), changes,
       base: draftUrl(draft, getRequestBaseUrl(req), true)
     };
-    res.setHeader("Referrer-Policy", "no-referrer");
-    res.setHeader("X-Robots-Tag", "noindex, nofollow");
     res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'");
     if (json) return res.json({ ok: true, ...result });
     res.type("html").send(renderChanges(result));
-  });
+  }));
 
-  registerWebRoutes(app);
+  registerWebRoutes(app, limitReads);
 
-  app.get("/preview/:board/:version{/*path}", async (req, res, next) => {
-    if (getDraftRefFromRequest(req)) return next();
+  app.get("/preview/:board/:version{/*path}", onlyApex, limitReads(async (req, res) => {
     const viewer = previewViewer(req);
     if (!viewer) return sendNotFound(res);
     const { rows } = await pool.query(
@@ -357,19 +350,21 @@ export function createApp() {
     );
     if (!rows.length) return sendNotFound(res);
     return servePrivateVersion(req, res, rows[0]);
-  });
+  }));
 
   // A share resolves directly to a version, never to the draft URL parser.
-  app.get("/s/:token{/*path}", async (req, res, next) => {
-    if (getDraftRefFromRequest(req)) return next();
+  app.get("/s/:token{/*path}", onlyApex, limitReads(async (req, res) => {
     const version = await resolveShare(req.params.token);
-    if (!version) return sendNotFound(res);
+    if (!version) {
+      req.recordReadMiss("share", req.params.token);
+      return sendNotFound(res);
+    }
     return servePrivateVersion(req, res, version);
-  });
+  }));
 
   // Every draft URL serves raw uploaded HTML. A draft subdomain maps its whole
   // path; the apex uses /d/<draft>/... Both accept a draft ID or custom URL.
-  app.get("/{*path}", async (req, res, next) => {
+  app.get("/{*path}", limitReads(async (req, res, next) => {
     try {
       const target = draftTarget(req);
       if (!target) {
@@ -380,7 +375,7 @@ export function createApp() {
     } catch (error) {
       next(error);
     }
-  });
+  }));
 
   app.use((req, res) => {
     res.status(404).type("html").send(renderNotFound());
@@ -415,7 +410,10 @@ async function versionFiles(version) {
 
 async function comparisonReceipt(req, res, id, accountId) {
   const base = getHomeUrlForRequest(req);
-  const comparison = await readComparison(id, accountId, base);
+  const comparison = await readComparison(id, accountId, base).catch(error => {
+    if (error.statusCode === 404) req.recordReadMiss?.("comparison", id);
+    throw error;
+  });
   res.json({ ok: true, url: `${base}/c/${id}`, ...comparison });
 }
 
@@ -508,6 +506,7 @@ async function handleUpload(req, res, next) {
       // same draft from any machine. A draftId sent with it must name that
       // same draft; with a free slug, draftId names the draft to rename.
       const slugDraft = slug ? await findDraftBySlug(client, slug) : null;
+      if (!slugDraft && isDraftId(slug)) throw httpError(422, slugProblem(slug));
       if (slugDraft && slugDraft.account_id !== req.auth.account_id) {
         throw httpError(409, `The custom URL "${slug}" belongs to another account.`);
       }
@@ -919,6 +918,9 @@ function slugRequestProblem(slug, capabilities) {
       message: "Custom URLs are not enabled for this account. Upload without --slug."
     };
   }
+  // A 26-character slug could predate longer IDs. Check availability under
+  // the existing slug lookup before refusing to assign a new one.
+  if (isDraftId(slug)) return null;
   const problem = slugProblem(slug);
   return problem ? { status: 422, message: problem } : null;
 }
@@ -932,6 +934,7 @@ async function slugStatus(slug, req, capabilities) {
     [slug]
   );
   const owner = result.rows[0];
+  if (!owner && isDraftId(slug)) return { slug, status: "unavailable", message: slugProblem(slug) };
   if (!owner) return { slug, status: "available" };
   if (owner.account_id === req.auth.account_id) return { slug, status: "yours" };
   return { slug, status: "taken", message: `The custom URL "${slug}" belongs to another account.` };
@@ -978,7 +981,7 @@ async function serveDraft(req, res, { ref, segments }) {
     versionNumber = Number(parts[1]);
     parts = parts.slice(2);
   }
-  const { draft, version } = await findDraftVersion(ref, versionNumber, ownerId(req, await optionalAuth(req)));
+  const { draft, version } = await findDraftVersion(req, ref, versionNumber, ownerId(req, await optionalAuth(req)));
   if (!draft || !version) return sendNotFound(res);
   return servePages(req, res, draft, version, parts);
 }
@@ -1030,8 +1033,6 @@ async function sendPage(res, { draft, version, page, req, raw = false }) {
   res.setHeader("X-Postplan-Draft-Id", draft.id);
   res.setHeader("X-Postplan-Draft-Version", String(Number(version.version_number)));
   if (draft.is_private) {
-    res.setHeader("Referrer-Policy", "no-referrer");
-    res.setHeader("X-Robots-Tag", "noindex, nofollow");
     res.setHeader("Content-Security-Policy", "frame-ancestors 'self'");
     res.vary("Cookie").vary("Authorization");
   }
@@ -1123,7 +1124,11 @@ function draftContentSecurityPolicy({ allowInlineScripts = false } = {}) {
 }
 
 // `ref` is a draft ID or a custom URL slug; the formats never overlap.
-async function findDraftVersion(ref, versionNumber, accountId) {
+async function findDraftVersion(req, ref, versionNumber, accountId) {
+  if (!isDraftId(ref) && slugProblem(ref)) {
+    req.recordReadMiss("draft", ref);
+    return { draft: null, version: null };
+  }
   const draftResult = await pool.query(
     `
       SELECT *
@@ -1137,7 +1142,10 @@ async function findDraftVersion(ref, versionNumber, accountId) {
   );
 
   const draft = draftResult.rows[0] || null;
-  if (!draft) return { draft: null, version: null };
+  if (!draft) {
+    req.recordReadMiss("draft", ref);
+    return { draft: null, version: null };
+  }
 
   const versionResult = versionNumber
     ? await pool.query(
@@ -1229,6 +1237,8 @@ function readAsset(name) {
 }
 
 function noStoreHeaders(req, res, next) {
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-Robots-Tag", "noindex, nofollow");
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Cache-Control", "no-store");
   next();

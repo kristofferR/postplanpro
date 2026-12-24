@@ -1,4 +1,5 @@
-const DRAFT_ID_PATTERN = /^[a-z0-9]{12}$/;
+import { isDraftId } from "./ids.js";
+
 // Custom URLs ("slugs") are one DNS label: 3-40 characters of a-z, 0-9, and
 // inner hyphens. A slug can never look like a generated draft ID.
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/;
@@ -18,8 +19,8 @@ export function slugProblem(slug) {
   if (slug.slice(2, 4) === "--") {
     return "Custom URLs cannot have hyphens as the third and fourth characters.";
   }
-  if (DRAFT_ID_PATTERN.test(slug)) {
-    return "Custom URLs cannot be 12 letters and numbers; that is the draft ID format.";
+  if (isDraftId(slug)) {
+    return "Custom URLs cannot be 12 or 26 letters and numbers. Those lengths are reserved for draft IDs.";
   }
   if (RESERVED_SLUGS.has(slug)) {
     return `"${slug}" is reserved.`;
@@ -28,11 +29,7 @@ export function slugProblem(slug) {
 }
 
 export function getRequestBaseUrl(req) {
-  const forwardedProto = req.get("x-forwarded-proto");
-  const protocol = forwardedProto
-    ? forwardedProto.split(",")[0].trim()
-    : req.protocol || "http";
-  return `${protocol}://${req.get("host")}`;
+  return `${req.protocol}://${req.get("host")}`;
 }
 
 export function getHomeUrl({ publicBaseUrl, requestBaseUrl }) {
@@ -94,7 +91,7 @@ export function getDraftRefFromHost({ publicBaseUrl, host }) {
   if (!requestHost || !requestHost.endsWith(`.${rootHost}`)) return null;
 
   const label = requestHost.slice(0, -(rootHost.length + 1));
-  if (DRAFT_ID_PATTERN.test(label) || !slugProblem(label)) return label;
+  if (isDraftId(label) || !slugProblem(label)) return label;
   return null;
 }
 

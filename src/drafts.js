@@ -3,6 +3,7 @@ import { draftUrl, httpError } from "./access.js";
 import { config } from "./config.js";
 import { getDraftRawUrl } from "./public-url.js";
 import { validRepo } from "./repo.js";
+import { isDraftId } from "./ids.js";
 
 // The "my docs" feed: every draft owned by an account, favorites first, then
 // newest first, with the aggregates a dashboard needs (latest version, version
@@ -130,7 +131,7 @@ export async function changeRepos(accountId, edits) {
   const ids = new Set();
   for (const edit of edits) {
     const { draftId, expectedVersion, before, after } = edit || {};
-    if (typeof draftId !== "string" || !/^[a-z0-9]{12}$/.test(draftId) || ids.has(draftId) ||
+    if (!isDraftId(draftId) || ids.has(draftId) ||
         !Number.isSafeInteger(expectedVersion) || expectedVersion < 1 || expectedVersion > 2147483647) {
       throw httpError(400, "Each edit needs a distinct draft ID and its current version.");
     }

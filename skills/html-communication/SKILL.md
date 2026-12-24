@@ -14,7 +14,9 @@ which results you measured and which are examples or estimates.
 
 ## Publish
 
-Use the installed `postplan` CLI. In PowerShell use `postplan.cmd`. If the CLI is
+For PostplanPro use this fork's `bin/postplan.js` with Node. The stock 0.0.15
+CLI rejects long draft IDs. For stock Postplan use the installed `postplan`
+CLI. In PowerShell use `postplan.cmd`. If the stock CLI is
 missing, run `npx --yes --ignore-scripts postplan@latest` outside a project
 with package manager restrictions. Run `postplan check --json` for account
 access, limits and sandbox capabilities. An offline check only tests markup.
