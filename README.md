@@ -13,7 +13,7 @@ Kris's fork of [Postplan](https://www.npmjs.com/package/postplan) for a self-hos
 
 New draft IDs use 26 random lowercase letters and digits. Existing 12-character IDs, version URLs and custom slugs still work. **Use this fork's CLI** (`node bin/postplan.js` after `bun install`). The stock 0.0.15 CLI rejects longer IDs in upload receipts and downloads.
 
-The CLI keeps a previously private file private even when you create a separate draft from it. Pass `--public` explicitly to publish a public copy.
+When copying a file previously published on this machine to the same API, the CLI asks the server to check the original draft's current visibility. A private draft stays private even with `--new`. Pass `--public` explicitly to publish a public copy. If the original is unavailable, choose `--private` or `--public`. A file without a local binding defaults to public.
 
 Anyone who knows a public URL or guesses a custom slug can read the draft and its history. For sensitive content use `--private` and share a single version with `postplan share`. Draft responses request no indexing and suppress the referrer. Keep URLs out of access logs, especially `/s/` tokens.
 
@@ -58,18 +58,18 @@ exec node node_modules/postplan/src/serve-latest.js
 
 If GitHub is unreachable at start, the installed commit keeps serving.
 
-The following upstream instructions assume the stock service. For PostplanPro use the bundled CLI and the serving rules above.
-
 # Postplan
 
 Postplan is a small service and CLI for publishing static HTML drafts from agents.
 
 ## CLI
 
-Install the CLI once on each machine. It needs Node 20 or newer. Sign in with an account key and confirm the server is reachable.
+From this fork's checkout, install the bundled CLI once on each machine with Bun and Node 20 or newer. Replace the example URL with your server's address before signing in.
 
 ```sh
-npm install -g postplan
+bun install
+bun link
+export POSTPLAN_API_URL=https://plans.example.com
 postplan auth login
 postplan check --json
 postplan check ./report.html --json
@@ -205,15 +205,17 @@ Uploads may contain inline JavaScript: classic or `type="module"` `<script>` blo
 
 ## Serving
 
-Each authorized draft request returns the exact uploaded HTML, byte for byte, to every client — browsers, `curl`, agent fetch tools, and HTTP libraries alike. There is no browser detection, no wrapper page, and no consent interstitial: a draft URL is just its HTML, so an agent that fetches one always gets the content a user uploaded. Responses carry `X-Postplan-Draft-Id` and `X-Postplan-Draft-Version` headers.
+For single-page drafts from full-access accounts, the canonical and version URLs return the viewer shell to every client, including `curl` and agents. This also applies when the owner opens a private draft. Append `/raw` to fetch the original HTML with scripts disabled. Access controls still apply.
 
-Responses also set a Content-Security-Policy. The CSP never changes the bytes a client reads, so it does not gate content for `curl` or agents in any way. Script-free drafts keep `script-src 'none'`. Scripted drafts use `sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox` without `allow-same-origin`, so their inline code can update the document but runs with an opaque origin and cannot read Postplan cookies or storage. Links with `target="_blank"` can open new tabs, and destination pages do not inherit the draft's sandbox restrictions. Use `rel="noopener noreferrer"` on external links. External scripts, fetch/XHR, workers, frames, objects, and forms remain blocked in the draft.
+Other accounts' drafts, multi-page drafts, private share links and private comparison previews serve the uploaded HTML directly. Responses carry `X-Postplan-Draft-Id` and `X-Postplan-Draft-Version` headers.
+
+For standard accounts, the Content-Security-Policy keeps `script-src 'none'` on script-free drafts. Scripted drafts use `sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox` without `allow-same-origin`, so their inline code can update the document but runs with an opaque origin and cannot read Postplan cookies or storage. Links with `target="_blank"` can open new tabs, and destination pages do not inherit the draft's sandbox restrictions. Use `rel="noopener noreferrer"` on external links. External scripts, fetch/XHR, workers, frames, objects, and forms remain blocked in the draft.
 
 Images, video, audio, and fonts may load from any https or data: URL, and stylesheets from any https URL, so assets hosted elsewhere embed directly. Postplan itself hosts only HTML.
 
-The upload API returns both `publicUrl` and `rawUrl`, and the CLI prints the raw URL as `Raw HTML`. With wildcard draft domains the raw URL uses the stable apex form (`https://postplan.dev/d/<draft-id>/raw`). The `/raw` suffix is an alias kept for the API and CLI; it serves the same bytes as the canonical URL:
+The upload API returns both `publicUrl` and `rawUrl`, and the CLI prints the raw URL as `Raw HTML`. With wildcard draft domains the raw URL uses the stable apex form (`https://postplan.dev/d/<draft-id>/raw`). These paths serve the original index page.
 
-- `https://<draft-id>.postplan.dev/` (or `/raw`)
+- `https://<draft-id>.postplan.dev/raw`
 - `https://<draft-id>.postplan.dev/v/<n>/raw`
 - `https://postplan.dev/d/<draft-id>/raw`
 - `https://postplan.dev/d/<draft-id>/v/<n>/raw`
@@ -224,7 +226,15 @@ Pages of a multi-page draft are served below the draft root, by file name or cle
 
 ## Verification
 
-Run `npm test`. To include concurrency, search, and access checks, set `POSTPLAN_TEST_DATABASE_URL` to a disposable PostgreSQL database. The integration test creates and removes an isolated schema and runs a local object store. It ignores the application's `DATABASE_URL`.
+Run `bun run test` for the Node test suite. The route tests mock database queries. To test share access across a server rollback in an isolated PGlite database, run `bun install --cwd scripts` and `node --test scripts/privacy.test.mjs`.
+
+For a manual end-to-end check, start the [local dev server](#local-dev) with no production environment variables set. In another shell, upload a draft and search for a word in it.
+
+```sh
+export POSTPLAN_API_URL=http://localhost:3000 POSTPLAN_API_KEY=dev-key
+node bin/postplan.js upload ./report.html --private --json
+node bin/postplan.js list --search "report" --json
+```
 
 ## Railway Provisioning
 

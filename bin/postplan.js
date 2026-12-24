@@ -161,14 +161,12 @@ program
       const remote = parseRemote(git(["config", "--local", "--get", "remote.origin.url"], process.cwd()));
       if (remote.host) Object.assign(gitMetadata, { repoOrg: remote.org, repoName: remote.name, repoHost: remote.host });
     }
-    const visibility = options.private ? "private" : options.public ? "public"
-      : mapping?.visibility === "private" ? "private" : undefined;
     const payload = {
       ...source.body,
       filename: source.filename,
       draftId,
       expectedVersion,
-      visibility: visibility || undefined,
+      visibility: options.private ? "private" : options.public ? "public" : undefined,
       slug: options.slug,
       description: options.description,
       metadata: {
@@ -183,13 +181,24 @@ program
       }
     };
 
+    // Only the immutable ID guarantees an in-place edit. Slugs can be reassigned.
+    const copyFrom = !payload.visibility && mapping && mapping.draftId !== draftId ? mapping.draftId : undefined;
+    const pending = pendingUpload(apiUrl, apiKey, source.resolved, payload, options, copyFrom);
+    payload.operationId = pending.id;
+    const visibility = payload.visibility;
+    // Another upload can rebind the path while a receipt is missing. Keep the
+    // original operation ID and respect the privacy of both drafts on retry.
+    const sources = visibility ? [] : [...new Set([pending.copyFrom, copyFrom].filter(Boolean))];
+    if (sources.length) {
+      payload.visibility = "inherit";
+      payload.copyFrom = sources;
+    }
     if (!options.json) {
       console.error(visibility === "private" ? "Uploading a private draft." :
+        sources.length ? "Checking the original draft's privacy before copying." :
         draftId || options.slug ? "Updating a draft keeps its visibility. New drafts are public." :
           "Uploading a public draft. Anyone with the link can read every version.");
     }
-    const pending = pendingUpload(apiUrl, apiKey, source.resolved, payload, options);
-    payload.operationId = pending.id;
     const { ok, status, body } = await requestJson(`${apiUrl}/api/v2/uploads`, {
       apiKey, body: payload, timeoutMs: 300_000
     });
@@ -199,7 +208,10 @@ program
       const hint = staleMapping
         ? "\nThe saved draft for this path belongs to another account or was deleted. Re-run with --new to publish a new draft."
         : "";
-      if (status >= 400 && status < 500 && status !== 408 && status !== 429) pending.finish();
+      // Dropping a previous source can silently make a later retry public.
+      const keepSource = body.code === "source_unavailable" || (pending.copyFrom && pending.copyFrom !== copyFrom)
+        || (pending.legacy && visibility === "private");
+      if (!keepSource && status >= 400 && status < 500 && status !== 408 && status !== 429) pending.finish();
       const error = apiError(status, body, `Upload rejected (HTTP ${status}): ${serverErrorMessage(body)}${hint}`);
       if (body.code === "version_conflict" && isDraftId(body.draftId) && expectedVersion &&
           Number.isSafeInteger(body.currentVersion) && body.currentVersion > expectedVersion) {
@@ -618,13 +630,8 @@ function parseVersion(value) {
 }
 
 function draftTarget(input, apiUrl, versionFlag) {
-  const ref = parseDraftRef(input, apiUrl);
+  const { ref, pathname } = parseDraftRef(input, apiUrl);
   if (!/^[a-z0-9-]+$/.test(ref)) throw new CliError("Invalid draft ID or slug.");
-  let pathname = "";
-  if (input.includes("://")) {
-    const url = new URL(input);
-    pathname = url.hostname.startsWith(ref + ".") ? url.pathname : url.pathname.replace(/^\/d\/[^/]+/, "");
-  }
   const version = /^\/v(?:\/|$)/.test(pathname) ? parseVersion(pathname.split("/")[2]) : undefined;
   if (versionFlag !== undefined && version && version !== parseVersion(versionFlag)) {
     throw new CliError("URL and --version name different versions.");
@@ -647,29 +654,93 @@ function currentThread() {
 
 // Publish a complete pending record atomically. Lost responses (including --new)
 // reuse the key, while the next deliberate create after a receipt gets a new key.
-function pendingUpload(apiUrl, apiKey, file, payload, options) {
+function pendingUpload(apiUrl, apiKey, file, payload, options, copyFrom) {
   if (options.operationId) return { id: options.operationId, finish() {} };
-  const key = sha256(JSON.stringify([apiUrl, sha256(apiKey), file, options.new, options.project, options.thread,
+  const keyFor = visibility => sha256(JSON.stringify([apiUrl, sha256(apiKey), file, options.new, options.project, options.thread,
     ...(options.repo || options.harness || options.model ? [options.repo, options.harness, options.model] : []),
-    { ...payload, metadata: undefined }]));
+    { ...payload, visibility, metadata: undefined }]));
   const directory = path.join(POSTPLAN_DIR, "pending");
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const record = path.join(directory, key);
-  const id = randomUUID();
-  const temporary = record + "." + id;
-  fs.writeFileSync(temporary, JSON.stringify({ id, metadata: payload.metadata }), { flag: "wx", mode: 0o600 });
-  try {
-    fs.linkSync(temporary, record);
-  } catch (error) {
-    if (error.code !== "EEXIST") throw error;
-  } finally {
-    fs.unlinkSync(temporary);
+  const key = keyFor(payload.visibility);
+  const record = path.join(directory, key + ".pending");
+  // The old CLI included automatic privacy in the key. The path's current
+  // binding cannot tell us which key it used before a lost response.
+  const legacy = legacyUpload(key);
+  const privateCopy = !payload.visibility && fs.readdirSync(directory).some(name => /^[a-f0-9]{64}$/.test(name))
+    && legacyUpload(keyFor("private"));
+  const saved = privateCopy || legacy;
+  if (saved) {
+    if (!payload.visibility && ((privateCopy && legacy) || fs.existsSync(record))) {
+      throw new CliError("Multiple pending uploads match this file. Choose --private or --public explicitly. " +
+        "If no pending upload matches your choice, the CLI starts a separate upload and leaves the others pending.");
+    }
+    if (privateCopy) payload.visibility = "private";
+    payload.metadata = saved.metadata;
+    return saved;
   }
-  const pending = JSON.parse(fs.readFileSync(record, "utf8"));
-  payload.metadata = pending.metadata;
-  return { id: pending.id, finish() {
-    if (readJson(record, null)?.id === pending.id) fs.rmSync(record, { force: true });
-  }};
+  const candidate = randomUUID();
+  const temporary = record + "." + candidate;
+  fs.mkdirSync(temporary, { mode: 0o700 });
+  try {
+    fs.writeFileSync(path.join(temporary, candidate), JSON.stringify({ metadata: payload.metadata, copyFrom }), { mode: 0o600 });
+    // Rename publishes a complete directory and cannot replace a nonempty one.
+    // Cleanup only unlinks its own ID, even if another upload has taken the key.
+    for (;;) {
+      try {
+        fs.renameSync(temporary, record);
+        return operation(candidate);
+      } catch (error) {
+        // Windows can report a destination directory as a permission error.
+        const occupied = process.platform === "win32" && ["EPERM", "EACCES"].includes(error.code) && fs.existsSync(record);
+        if (!occupied && !["ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+      }
+      try {
+        const [id] = fs.readdirSync(record);
+        if (!id) {
+          removeEmptyRecord();
+          continue;
+        }
+        const pending = JSON.parse(fs.readFileSync(path.join(record, id), "utf8"));
+        payload.metadata = pending.metadata;
+        return operation(id, pending.copyFrom);
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
+  } finally {
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }
+
+  function legacyUpload(legacyKey) {
+    let saved;
+    try {
+      saved = JSON.parse(fs.readFileSync(path.join(directory, legacyKey), "utf8"));
+    } catch (error) {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    }
+    // A delayed finish must never delete a replacement at the same path.
+    const completed = path.join(directory, sha256(saved.id) + ".done");
+    if (fs.existsSync(completed)) return null;
+    return { id: saved.id, metadata: saved.metadata, legacy: true,
+      finish() { fs.writeFileSync(completed, "", { mode: 0o600 }); }
+    };
+  }
+
+  function operation(id, copyFrom) {
+    return { id, copyFrom, finish() {
+      fs.rmSync(path.join(record, id), { force: true });
+      removeEmptyRecord();
+    }};
+  }
+
+  function removeEmptyRecord() {
+    try {
+      fs.rmdirSync(record);
+    } catch (error) {
+      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+    }
+  }
 }
 
 function readAuth(apiUrlOverride, { requireApiKey = true } = {}) {
@@ -706,7 +777,7 @@ async function setFavorite(input, options, favorite) {
 // Turns a draft ID, custom URL name, or draft URL into the draft's ref.
 // Draft URLs look like https://<ref>.postplan.dev/... or https://postplan.dev/d/<ref>/...
 function parseDraftRef(input, apiUrl) {
-  if (!input.includes("://")) return input.toLowerCase();
+  if (!input.includes("://")) return { ref: input.toLowerCase(), pathname: "" };
   let url;
   try {
     url = new URL(input);
@@ -715,9 +786,11 @@ function parseDraftRef(input, apiUrl) {
   }
   const apiHost = new URL(apiUrl).hostname;
   const apexMatch = url.pathname.match(/^\/d\/([^/]+)/);
-  if (apexMatch && [apiHost, "postplan.dev"].includes(url.hostname)) return apexMatch[1].toLowerCase();
+  if (apexMatch && [apiHost, "postplan.dev"].includes(url.hostname)) {
+    return { ref: apexMatch[1].toLowerCase(), pathname: url.pathname.slice(apexMatch[0].length) };
+  }
   if (url.hostname.endsWith(`.${apiHost}`)) {
-    return url.hostname.slice(0, -(apiHost.length + 1));
+    return { ref: url.hostname.slice(0, -(apiHost.length + 1)), pathname: url.pathname };
   }
   throw new CliError(`${input} is not a Postplan draft URL.`);
 }

@@ -151,6 +151,19 @@ export async function initDb() {
     -- Private drafts also set disabled_at so old releases fail closed on rollback.
     ALTER TABLE drafts ADD COLUMN IF NOT EXISTS is_private BOOLEAN NOT NULL DEFAULT false;
     ALTER TABLE drafts ADD COLUMN IF NOT EXISTS access_disabled BOOLEAN NOT NULL DEFAULT false;
+    -- A rolled-back server only writes disabled_at when the owner disables a draft.
+    -- Keep that write permanent even if the draft already had a privacy timestamp.
+    CREATE OR REPLACE FUNCTION preserve_draft_disable() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      NEW.access_disabled := true;
+      RETURN NEW;
+    END;
+    $$;
+    DROP TRIGGER IF EXISTS preserve_draft_disable ON drafts;
+    CREATE TRIGGER preserve_draft_disable
+      BEFORE UPDATE OF disabled_at ON drafts FOR EACH ROW
+      WHEN (OLD.is_private AND NEW.disabled_at IS NOT NULL AND NEW.disabled_at IS DISTINCT FROM OLD.disabled_at)
+      EXECUTE FUNCTION preserve_draft_disable();
     ALTER TABLE drafts ADD COLUMN IF NOT EXISTS project TEXT;
     ALTER TABLE drafts ADD COLUMN IF NOT EXISTS source_thread TEXT;
     ALTER TABLE draft_versions ADD COLUMN IF NOT EXISTS title TEXT;

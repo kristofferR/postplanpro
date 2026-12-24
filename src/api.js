@@ -362,8 +362,8 @@ export function createApp() {
     return servePrivateVersion(req, res, version);
   }));
 
-  // Every draft URL serves raw uploaded HTML. A draft subdomain maps its whole
-  // path; the apex uses /d/<draft>/... Both accept a draft ID or custom URL.
+  // A draft subdomain maps its whole path. The apex uses /d/<draft>/...
+  // Both accept a draft ID or custom URL.
   app.get("/{*path}", limitReads(async (req, res, next) => {
     try {
       const target = draftTarget(req);
@@ -417,9 +417,15 @@ async function comparisonReceipt(req, res, id, accountId) {
   res.json({ ok: true, url: `${base}/c/${id}`, ...comparison });
 }
 
+function checkVisibility(requested, isPrivate) {
+  if (requested && isPrivate !== (requested === "private")) {
+    throw httpError(409, "Visibility mismatch. Use the privacy controls or publish a separate draft with --new.");
+  }
+}
+
 async function handleUpload(req, res, next) {
   try {
-    const { filename, metadata = {}, draftId, description, operationId, expectedVersion, visibility } = req.body || {};
+    const { filename, metadata = {}, draftId, description, operationId, expectedVersion, copyFrom } = req.body || {};
     const modern = req.path.toLowerCase().replace(/\/$/, "") === "/api/v2/uploads";
     if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) throw httpError(400, "Invalid metadata.");
     if (operationId !== undefined && (typeof operationId !== "string" || !/^[a-zA-Z0-9_-]{16,128}$/.test(operationId))) {
@@ -428,6 +434,13 @@ async function handleUpload(req, res, next) {
     if (expectedVersion !== undefined && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)) {
       throw httpError(400, "Invalid base version.");
     }
+    const inherit = req.body?.visibility === "inherit";
+    const sources = inherit ? copyFrom : [];
+    if (inherit && (!modern || !Array.isArray(sources) || !sources.length || sources.length > 2 || !sources.every(isDraftId))) {
+      throw httpError(400, "Inheriting visibility requires the original draft IDs on the v2 upload endpoint.");
+    }
+    // Only explicit choices belong in the fingerprint. A retry can have a new local binding.
+    const visibility = inherit ? undefined : req.body?.visibility;
     if (visibility !== undefined && (!modern || !["private", "public"].includes(visibility))) {
       throw httpError(400, "Specify private or public on the v2 upload endpoint.");
     }
@@ -495,17 +508,19 @@ async function handleUpload(req, res, next) {
         if (rows.length) {
           if (rows[0].fingerprint !== fingerprint) throw httpError(409, "Operation ID was used for a different upload.", { code: "operation_conflict" });
           const saved = rows[0].receipt;
-          const draft = await findOwnedDraft(client, saved.draftId, accountId);
+          const [draft] = await lockUploadDrafts(client, accountId, saved.draftId);
           if (!draft || draft.access_disabled || (draft.disabled_at && !draft.is_private)) {
             throw httpError(409, "The original upload was deleted or disabled. No new draft was created.");
           }
+          checkVisibility(visibility, draft.is_private);
           return { ...saved, slug: draft.slug, visibility: draft.is_private ? "private" : "public" };
         }
       }
       // A slug is the draft's portable identity: the same slug updates the
       // same draft from any machine. A draftId sent with it must name that
       // same draft; with a free slug, draftId names the draft to rename.
-      const slugDraft = slug ? await findDraftBySlug(client, slug) : null;
+      const drafts = await lockUploadDrafts(client, accountId, draftId, slug, sources);
+      const slugDraft = slug && drafts.find(d => d.slug === slug);
       if (!slugDraft && isDraftId(slug)) throw httpError(422, slugProblem(slug));
       if (slugDraft && slugDraft.account_id !== req.auth.account_id) {
         throw httpError(409, `The custom URL "${slug}" belongs to another account.`);
@@ -517,17 +532,23 @@ async function handleUpload(req, res, next) {
         );
       }
 
-      const existingDraft =
-        slugDraft || (draftId ? await findOwnedDraft(client, draftId, req.auth.account_id) : null);
+      const existingDraft = slugDraft || drafts.find(d => d.id === draftId);
       if (draftId && !existingDraft) {
         throw httpError(404, "Draft not found.");
       }
 
       if (existingDraft?.access_disabled || (existingDraft?.disabled_at && !existingDraft.is_private)) throw httpError(409, "Draft is disabled.");
-      const isPrivate = existingDraft ? Boolean(existingDraft.is_private) : visibility === "private";
-      if (visibility && isPrivate !== (visibility === "private")) {
-        throw httpError(409, "Visibility mismatch. Use the privacy controls or publish a separate draft with --new.");
+      let requested = visibility;
+      for (const id of sources) {
+        const source = drafts.find(d => d.id === id);
+        if (!source || source.access_disabled || (source.disabled_at && !source.is_private)) {
+          throw httpError(409, "Cannot verify the original draft's visibility. Choose --private or --public explicitly.",
+            { code: "source_unavailable" });
+        }
+        if (source.is_private) requested = "private";
       }
+      const isPrivate = existingDraft ? Boolean(existingDraft.is_private) : requested === "private";
+      checkVisibility(requested, isPrivate);
       const currentVersion = existingDraft?.current_version_id
         ? (
             await client.query(
@@ -963,13 +984,8 @@ function draftTarget(req) {
   return { ref: segments[1].toLowerCase(), segments: segments.slice(2) };
 }
 
-// Serve the exact uploaded HTML, byte for byte, to EVERY client — browsers,
-// curl, and agent fetchers alike. There is deliberately no browser detection,
-// iframe wrapper, or consent interstitial: any heuristic that tried to tell an
-// agent from a browser inevitably misclassified some agent fetcher and hid the
-// draft content the service exists to share. A draft URL is just its HTML.
-// PostplanPro: full-access drafts are the exception and open in a viewer
-// shell; their /raw URL still serves the exact bytes.
+// All clients get the same response. Single-page full-access drafts open in
+// the viewer shell. Their /raw URL still serves the exact bytes.
 //
 // Below the draft root: "v/<n>/" pins a version, "raw" (or "raw/") names the
 // index page, and anything else names a page of a multi-page version.
@@ -1164,37 +1180,17 @@ async function findDraftVersion(req, ref, versionNumber, accountId) {
   return { draft, version: versionResult.rows[0] || null };
 }
 
-// Both draft lookups lock the row, so concurrent uploads to one draft take
-// version numbers one at a time instead of colliding.
-async function findOwnedDraft(client, draftId, accountId) {
-  const result = await client.query(
-    `
-      SELECT *
-      FROM drafts
-      WHERE id = $1
-        AND account_id = $2
-        AND deleted_at IS NULL
-      LIMIT 1
-      FOR UPDATE
-    `,
-    [draftId, accountId]
+// Lock sources and destination in the same order for concurrent copies in
+// opposite directions. A slug can also be claimed by another account.
+async function lockUploadDrafts(client, accountId, draftId, slug, sources = []) {
+  if (!draftId && !slug && !sources.length) return [];
+  const { rows } = await client.query(
+    `SELECT * FROM drafts WHERE deleted_at IS NULL
+       AND (slug = $1 OR (account_id = $2 AND (id = $3 OR id = ANY($4::text[]))))
+     ORDER BY id FOR UPDATE`,
+    [slug, accountId, draftId, sources]
   );
-  return result.rows[0] || null;
-}
-
-async function findDraftBySlug(client, slug) {
-  const result = await client.query(
-    `
-      SELECT *
-      FROM drafts
-      WHERE slug = $1
-        AND deleted_at IS NULL
-      LIMIT 1
-      FOR UPDATE
-    `,
-    [slug]
-  );
-  return result.rows[0] || null;
+  return rows;
 }
 
 async function requireAuth(req, res, next) {

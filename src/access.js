@@ -18,7 +18,9 @@ export async function restrictDraft(accountId, id, action, reason) {
   if (action !== "private" && action !== "disable") throw httpError(400, "Invalid action.");
   // No inverse toggle. Making a private draft public would also expose its history.
   const result = await pool.query(
-    `UPDATE drafts SET is_private = is_private OR $3, access_disabled = NOT $3, disabled_at = now(), disabled_reason = $4, updated_at = now()
+    `UPDATE drafts SET is_private = is_private OR $3, access_disabled = NOT $3,
+       disabled_at = CASE WHEN $3 THEN coalesce(disabled_at, now()) ELSE now() END,
+       disabled_reason = $4, updated_at = now()
      WHERE (id = $1 OR slug = $1) AND account_id = $2 AND deleted_at IS NULL
        AND NOT access_disabled AND (disabled_at IS NULL OR is_private) RETURNING id`,
     [id, accountId, action === "private", action === "private" ? "Private draft." : reason || "Disabled by owner."]

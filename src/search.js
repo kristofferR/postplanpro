@@ -13,9 +13,17 @@ export function searchSections(pages) {
     function flush() {
       const body = words.join(" ").replace(/\s+/g, " ").trim();
       if (!body && !heading) return;
-      for (let i = 0; i < Math.max(body.length, 1); i += 16000) {
-        sections.push({ path, heading, anchor, body: body.slice(i, i + 16000).toWellFormed() });
-      }
+      let start = 0;
+      do {
+        let end = start + 16000;
+        if (end < body.length) {
+          const space = body.slice(start, end + 1).lastIndexOf(" ");
+          if (space > 0) end = start + space;
+          else if (body.codePointAt(end - 1) > 0xffff) end--;
+        }
+        sections.push({ path, heading, anchor, body: body.slice(start, end).toWellFormed() });
+        start = body[end] === " " ? end + 1 : end;
+      } while (start < body.length);
       words = [];
     }
     const stack = [parse(html)];

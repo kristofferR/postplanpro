@@ -7,9 +7,11 @@ const views = { all: "All drafts", favorites: "Favorites", comparisons: "Compari
 function project(draft) {
   if (draft.project) return { key: "project:" + draft.project, label: draft.project };
   if (!draft.repoOrg || !draft.repoName) return { key: "none", label: "Unassigned" };
-  const label = draft.repoOrg + "/" + draft.repoName;
+  const repo = draft.repoOrg + "/" + draft.repoName;
+  const host = draft.repoHost?.toLowerCase();
+  const label = host ? host + "/" + repo : repo;
   // Legacy local-folder tags have no host and may not exist on GitHub.
-  return { key: "repo:" + label, label, href: draft.repoHost ? `https://${draft.repoHost}/${label}` : null };
+  return { key: "repo:" + label, label, repo, href: host ? `https://${label}` : null };
 }
 
 function projectList(drafts) {
@@ -18,7 +20,6 @@ function projectList(drafts) {
     const item = project(draft);
     if (!groups.has(item.key)) groups.set(item.key, { ...item, count: 0, lastPush: 0 });
     const group = groups.get(item.key);
-    if (draft.repoHost && item.href) group.href = item.href;
     if (draft.latestVersionAt) group.lastPush = Math.max(group.lastPush, new Date(draft.latestVersionAt).getTime());
     group.count++;
   }
@@ -157,7 +158,12 @@ function empty(title, text, symbol = "drafts") {
 export function libraryPage({ session, drafts, results = drafts, query, comparisons, params }) {
   const groups = projectList(drafts);
   const view = typeof params.view === "string" && Object.hasOwn(views, params.view) ? params.view : "all";
-  const current = view === "all" ? groups.get(params.project) : null;
+  let current = view === "all" ? groups.get(params.project) : null;
+  // Older dashboard links used the repository path alone.
+  if (view === "all" && !current && typeof params.project === "string" && params.project.startsWith("repo:")) {
+    const matches = [...groups.values()].filter(g => g.repo && "repo:" + g.repo === params.project);
+    if (matches.length === 1) current = matches[0];
+  }
   const accessOptions = { "": "All access", public: "Public", private: "Private", ...(!query && { disabled: "Disabled" }) };
   const sorts = { "": query ? "Relevance" : "Last edited", ...(query && { edited: "Last edited" }), name: "Title", versions: "Most versions" };
   const access = typeof params.access === "string" && Object.hasOwn(accessOptions, params.access) ? params.access : "";
@@ -186,7 +192,7 @@ export function library(model) {
   const action = creating ? '<a class="action" href="?view=comparisons">Cancel</a>' :
     `<a class="button" href="?view=new">${icon(boards ? "plus" : "compare")}${boards ? "New comparison" : "Compare drafts"}</a>`;
   const title = `<div class="title-line"><h1>${esc(heading)}</h1>
-    ${current?.href ? `<a class="repo-link" href="${esc(current.href)}" target="_blank" rel="noopener noreferrer">GitHub ↗</a>` : ""}${action}</div>`;
+    ${current?.href ? `<a class="repo-link" href="${esc(current.href)}" target="_blank" rel="noopener noreferrer">Repository ↗</a>` : ""}${action}</div>`;
   const content = boards ? comparisonList(comparisons) : creating ? newComparison(drafts) :
     draftList(model);
   return { title: heading + " · Postplan", body: `<div class="library">${nav}<main id="content">${title}${content}</main></div>` };
