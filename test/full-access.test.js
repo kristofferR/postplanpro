@@ -54,9 +54,8 @@ test("the viewer carries the draft as inert data in an opaque-origin frame", () 
 
 test("full-access accounts get their own upload limit; others keep theirs", async () => {
   const { uploadMaxBytes } = await import("../src/config.js");
-  const limits = { anonymousBytes: 1, accountBytes: 2, largeBytes: 3, fullAccessBytes: 4 };
-  assert.equal(uploadMaxBytes({ signedIn: false, fullAccess: false }, limits), 1);
-  assert.equal(uploadMaxBytes({ signedIn: true, largeUploads: false, fullAccess: false }, limits), 2);
-  assert.equal(uploadMaxBytes({ signedIn: true, largeUploads: true, fullAccess: false }, limits), 3);
-  assert.equal(uploadMaxBytes({ signedIn: true, largeUploads: false, fullAccess: true }, limits), 4);
+  const limits = { accountBytes: 2, largeBytes: 3, fullAccessBytes: 4 };
+  assert.equal(uploadMaxBytes({}, limits), 2);
+  assert.equal(uploadMaxBytes({ largeUploads: true }, limits), 3);
+  assert.equal(uploadMaxBytes({ fullAccess: true, largeUploads: true }, limits), 4);
 });

@@ -1,7 +1,7 @@
 import pg from "pg";
 import { config, requireEnv } from "./config.js";
 import { sha256 } from "./crypto.js";
-import { newInternalId } from "./ids.js";
+import { DRAFT_ID_PATTERN, newInternalId } from "./ids.js";
 
 const { Pool } = pg;
 export const publicUploadAuth = {
@@ -145,8 +145,115 @@ export async function initDb() {
     ALTER TABLE draft_versions ADD COLUMN IF NOT EXISTS ci_actor TEXT;
     ALTER TABLE draft_versions ADD COLUMN IF NOT EXISTS page_count INTEGER NOT NULL DEFAULT 1;
     ALTER TABLE drafts ADD COLUMN IF NOT EXISTS slug TEXT;
+    ALTER TABLE drafts ADD COLUMN IF NOT EXISTS favorited_at TIMESTAMPTZ;
     ALTER TABLE accounts ADD COLUMN IF NOT EXISTS flags TEXT[] NOT NULL DEFAULT '{}';
     CREATE UNIQUE INDEX IF NOT EXISTS drafts_slug_idx ON drafts(slug);
+    -- Older servers allow 26-character slugs and look up IDs and slugs
+    -- interchangeably. Grandfather unchanged slugs, but never overlap them.
+    CREATE OR REPLACE FUNCTION reserve_draft_ids() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF (NEW.slug ~ '${DRAFT_ID_PATTERN.source}' AND (TG_OP = 'INSERT' OR NEW.slug IS DISTINCT FROM OLD.slug))
+        OR (TG_OP = 'INSERT' AND EXISTS (SELECT 1 FROM drafts WHERE slug = NEW.id)) THEN
+        RAISE EXCEPTION 'Custom URL conflicts with a draft ID'
+          USING ERRCODE = '23505', CONSTRAINT = 'drafts_slug_idx';
+      END IF;
+      RETURN NEW;
+    END;
+    $$;
+    DROP TRIGGER IF EXISTS reserve_draft_ids ON drafts;
+    CREATE TRIGGER reserve_draft_ids
+      BEFORE INSERT OR UPDATE OF slug ON drafts FOR EACH ROW
+      EXECUTE FUNCTION reserve_draft_ids();
+    -- Private drafts also set disabled_at so old releases fail closed on rollback.
+    ALTER TABLE drafts ADD COLUMN IF NOT EXISTS is_private BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE drafts ADD COLUMN IF NOT EXISTS access_disabled BOOLEAN NOT NULL DEFAULT false;
+    -- A rolled-back server only writes disabled_at when the owner disables a draft.
+    -- Keep that write permanent even if the draft already had a privacy timestamp.
+    CREATE OR REPLACE FUNCTION preserve_draft_disable() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      NEW.access_disabled := true;
+      RETURN NEW;
+    END;
+    $$;
+    DROP TRIGGER IF EXISTS preserve_draft_disable ON drafts;
+    CREATE TRIGGER preserve_draft_disable
+      BEFORE UPDATE OF disabled_at ON drafts FOR EACH ROW
+      WHEN (OLD.is_private AND NEW.disabled_at IS NOT NULL AND NEW.disabled_at IS DISTINCT FROM OLD.disabled_at)
+      EXECUTE FUNCTION preserve_draft_disable();
+    -- Every legacy upload selects its version in the same transaction as
+    -- the insert. Only a server that checked the private draft's base version
+    -- sets this transaction-local ID. Disabled drafts always reject uploads.
+    CREATE OR REPLACE FUNCTION guard_draft_upload() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF OLD.access_disabled OR NOT OLD.is_private
+        OR current_setting('postplan.private_draft', true) IS DISTINCT FROM OLD.id THEN
+        RAISE EXCEPTION 'Upload to protected draft refused' USING ERRCODE = '42501';
+      END IF;
+      RETURN NEW;
+    END;
+    $$;
+    DROP TRIGGER IF EXISTS guard_draft_upload ON drafts;
+    CREATE TRIGGER guard_draft_upload
+      BEFORE UPDATE OF current_version_id ON drafts FOR EACH ROW
+      WHEN (OLD.is_private OR OLD.access_disabled OR OLD.disabled_at IS NOT NULL)
+      EXECUTE FUNCTION guard_draft_upload();
+    ALTER TABLE drafts ADD COLUMN IF NOT EXISTS project TEXT;
+    ALTER TABLE drafts ADD COLUMN IF NOT EXISTS source_thread TEXT;
+    ALTER TABLE draft_versions ADD COLUMN IF NOT EXISTS title TEXT;
+    ALTER TABLE draft_versions ADD COLUMN IF NOT EXISTS harness TEXT;
+    ALTER TABLE draft_versions ADD COLUMN IF NOT EXISTS model TEXT;
+
+    CREATE TABLE IF NOT EXISTS upload_operations (
+      account_id TEXT NOT NULL REFERENCES accounts(id),
+      operation_id TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      receipt JSONB NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (account_id, operation_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS draft_shares (
+      id TEXT PRIMARY KEY,
+      version_id TEXT NOT NULL REFERENCES draft_versions(id),
+      token_hash TEXT UNIQUE NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      expires_at TIMESTAMPTZ,
+      revoked_at TIMESTAMPTZ
+    );
+    CREATE INDEX IF NOT EXISTS draft_shares_version_idx ON draft_shares(version_id);
+
+    CREATE TABLE IF NOT EXISTS draft_search (
+      draft_id TEXT NOT NULL REFERENCES drafts(id),
+      version_id TEXT NOT NULL REFERENCES draft_versions(id),
+      path TEXT NOT NULL,
+      section_number INTEGER NOT NULL,
+      anchor TEXT,
+      heading TEXT,
+      body TEXT NOT NULL,
+      terms TSVECTOR GENERATED ALWAYS AS
+        (to_tsvector('simple', coalesce(heading, '') || ' ' || body)) STORED,
+      PRIMARY KEY (draft_id, section_number)
+    );
+    CREATE INDEX IF NOT EXISTS draft_search_terms_idx ON draft_search USING gin(terms);
+
+    CREATE TABLE IF NOT EXISTS comparisons (
+      id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL REFERENCES accounts(id),
+      title TEXT NOT NULL,
+      is_public BOOLEAN NOT NULL DEFAULT false,
+      picked INTEGER,
+      picked_version_id TEXT REFERENCES draft_versions(id),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS comparisons_account_idx ON comparisons(account_id);
+    CREATE TABLE IF NOT EXISTS comparison_entries (
+      comparison_id TEXT NOT NULL REFERENCES comparisons(id),
+      position INTEGER NOT NULL CHECK (position BETWEEN 0 AND 25),
+      draft_id TEXT NOT NULL REFERENCES drafts(id),
+      version_id TEXT NOT NULL REFERENCES draft_versions(id),
+      PRIMARY KEY (comparison_id, position),
+      UNIQUE (comparison_id, draft_id)
+    );
   `);
 
   await ensurePublicUploadApiKey();
